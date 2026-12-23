@@ -1,0 +1,19 @@
+{
+  "name": "pilcrow-panel",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Pilcrow panel: login, machine list, enrolment tokens and agent relay",
+  "license": "GPL-3.0-or-later",
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "scripts": {
+    "start": "node src/server.js",
+    "test": "node --test test/*.test.js",
+    "cli": "node src/cli.js"
+  },
+  "dependencies": {
+    "ws": "^8.23.4"
+  }
+}
