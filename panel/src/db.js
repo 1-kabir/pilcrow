@@ -39,7 +39,7 @@ export function openDb(file) {
       key_hash TEXT NOT NULL,
       hostname TEXT,
       os TEXT,
-      agent_version TEXT,
+      node_version TEXT,
       created_at INTEGER NOT NULL,
       last_seen_at INTEGER,
       online INTEGER NOT NULL DEFAULT 0

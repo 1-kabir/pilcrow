@@ -13,7 +13,7 @@ pub struct Credentials {
 }
 
 pub fn credentials_path(state_dir: &Path) -> PathBuf {
-    state_dir.join("agent.json")
+    state_dir.join("node.json")
 }
 
 pub fn save_credentials(state_dir: &Path, creds: &Credentials) -> Result<()> {
@@ -31,7 +31,7 @@ pub fn save_credentials(state_dir: &Path, creds: &Credentials) -> Result<()> {
 pub fn load_credentials(state_dir: &Path) -> Result<Credentials> {
     let path = credentials_path(state_dir);
     let raw = fs::read_to_string(&path)
-        .with_context(|| format!("reading credentials from {} (run `pilcrow-agent enroll` first)", path.display()))?;
+        .with_context(|| format!("reading credentials from {} (run `pilcrow-node enroll` first)", path.display()))?;
     serde_json::from_str(&raw).with_context(|| format!("parsing {}", path.display()))
 }
 
@@ -57,7 +57,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        std::env::temp_dir().join(format!("pilcrow-agent-test-{}-{nanos}", std::process::id()))
+        std::env::temp_dir().join(format!("pilcrow-node-test-{}-{nanos}", std::process::id()))
     }
 
     #[test]
@@ -67,7 +67,7 @@ mod tests {
             panel_url: "http://localhost:8787".into(),
             machine_id: "m_abc".into(),
             machine_key: "pc_mk_secret".into(),
-            ws_url: "ws://localhost:8787/agent/ws".into(),
+            ws_url: "ws://localhost:8787/node/ws".into(),
             enrolled_at: 1_700_000_000_000,
         };
         save_credentials(&dir, &creds).unwrap();

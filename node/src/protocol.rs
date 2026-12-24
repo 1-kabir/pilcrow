@@ -2,9 +2,9 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case")]
-pub enum AgentMessage {
+pub enum NodeMessage {
     Hello {
-        agent_version: String,
+        node_version: String,
         hostname: String,
         os: String,
     },
@@ -35,17 +35,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn agent_messages_serialise_with_type_tag() {
-        let hello = AgentMessage::Hello {
-            agent_version: "0.1.0".into(),
+    fn node_messages_serialise_with_type_tag() {
+        let hello = NodeMessage::Hello {
+            node_version: "0.1.0".into(),
             hostname: "kabir-box".into(),
             os: "linux".into(),
         };
         assert_eq!(
             serde_json::to_string(&hello).unwrap(),
-            r#"{"type":"hello","agent_version":"0.1.0","hostname":"kabir-box","os":"linux"}"#
+            r#"{"type":"hello","node_version":"0.1.0","hostname":"kabir-box","os":"linux"}"#
         );
-        let heartbeat = AgentMessage::Heartbeat { ts: 12345 };
+        let heartbeat = NodeMessage::Heartbeat { ts: 12345 };
         assert_eq!(
             serde_json::to_string(&heartbeat).unwrap(),
             r#"{"type":"heartbeat","ts":12345}"#

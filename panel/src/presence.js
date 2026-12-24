@@ -79,7 +79,7 @@ export class Presence {
   listMachines() {
     return this.db
       .prepare(
-        `SELECT id, name, hostname, os, agent_version, created_at, last_seen_at, online
+        `SELECT id, name, hostname, os, node_version, created_at, last_seen_at, online
          FROM machines ORDER BY created_at ASC, name ASC`
       )
       .all()
@@ -88,7 +88,7 @@ export class Presence {
         name: r.name,
         hostname: r.hostname,
         os: r.os,
-        agentVersion: r.agent_version,
+        nodeVersion: r.node_version,
         createdAt: r.created_at,
         lastSeenAt: r.last_seen_at,
         online: Boolean(r.online),

@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Pilcrow panel: login, machine list, enrolment tokens and agent relay",
+  "description": "Pilcrow panel: login, machine list, enrolment tokens and node relay",
   "license": "GPL-3.0-or-later",
   "engines": {
     "node": ">=22.5.0"

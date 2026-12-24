@@ -8,7 +8,7 @@ pub mod registry;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const AGENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const NODE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub fn default_state_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("PILCROW_STATE_DIR") {

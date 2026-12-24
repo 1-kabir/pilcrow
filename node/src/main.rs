@@ -1,12 +1,12 @@
 use anyhow::{anyhow, Context, Result};
 use clap::{Parser, Subcommand};
-use pilcrow_agent::{client, credentials, default_state_dir, enrol, registry};
+use pilcrow_node::{client, credentials, default_state_dir, enrol, registry};
 use std::path::PathBuf;
 
 #[derive(Parser, Debug)]
-#[command(name = "pilcrow-agent", version, about = "Pilcrow machine agent")]
+#[command(name = "pilcrow-node", version, about = "Pilcrow machine node")]
 struct Cli {
-    /// Directory for agent credentials and the stray-process registry
+    /// Directory for node credentials and the stray-process registry
     #[arg(long, env = "PILCROW_STATE_DIR", global = true)]
     state_dir: Option<PathBuf>,
 
@@ -30,7 +30,7 @@ enum Command {
     },
     /// Connect to the panel, sending heartbeats and reconnecting with backoff
     Run,
-    /// Show saved agent identity (without the machine key)
+    /// Show saved node identity (without the machine key)
     Status,
     /// Spawn a tracked child process; it is registered as a stray until it exits
     Spawn {
@@ -60,7 +60,7 @@ async fn main() -> Result<()> {
         Command::Run => {
             let creds = credentials::load_credentials(&dir)?;
             println!(
-                "starting agent {} for machine {} -> {}",
+                "starting node {} for machine {} -> {}",
                 env!("CARGO_PKG_VERSION"),
                 creds.machine_id,
                 creds.ws_url

@@ -122,14 +122,14 @@ test('panel end-to-end: login, enrolment, websocket heartbeat and offline transi
         name: 'CI Box',
         hostname: 'ci-host',
         os: 'linux',
-        agent_version: '0.1.0',
+        node_version: '0.1.0',
       }),
     });
     assert.equal(enrolRes.status, 201);
     const enrolled = await enrolRes.json();
     assert.match(enrolled.machine_id, /^m_/);
     assert.match(enrolled.machine_key, /^pc_mk_/);
-    assert.equal(enrolled.ws_url, `ws://127.0.0.1:${port}/agent/ws`);
+    assert.equal(enrolled.ws_url, `ws://127.0.0.1:${port}/node/ws`);
 
     // Reuse rejected.
     const reuse = await fetch(`${base}/api/enrol`, {
@@ -139,7 +139,7 @@ test('panel end-to-end: login, enrolment, websocket heartbeat and offline transi
     });
     assert.equal(reuse.status, 409);
 
-    // Machine appears offline before the agent connects.
+    // Machine appears offline before the node connects.
     let machines = (await (await fetch(`${base}/api/machines`, { headers: { cookie } })).json()).machines;
     assert.equal(machines.length, 1);
     assert.equal(machines[0].online, false);
@@ -162,7 +162,7 @@ test('panel end-to-end: login, enrolment, websocket heartbeat and offline transi
     assert.equal(welcome.machine_id, enrolled.machine_id);
     assert.equal(welcome.heartbeat_interval_ms, 40);
 
-    ws.send(JSON.stringify({ type: 'hello', hostname: 'ci-host', os: 'linux', agent_version: '0.1.0' }));
+    ws.send(JSON.stringify({ type: 'hello', hostname: 'ci-host', os: 'linux', node_version: '0.1.0' }));
     await waitForMessage(ws, (m) => m.type === 'hello_ack');
 
     ws.send(JSON.stringify({ type: 'heartbeat', ts: 12345 }));
@@ -172,7 +172,7 @@ test('panel end-to-end: login, enrolment, websocket heartbeat and offline transi
     machines = (await (await fetch(`${base}/api/machines`, { headers: { cookie } })).json()).machines;
     assert.equal(machines[0].online, true);
     assert.equal(machines[0].hostname, 'ci-host');
-    assert.equal(machines[0].agentVersion, '0.1.0');
+    assert.equal(machines[0].nodeVersion, '0.1.0');
     assert.ok(machines[0].lastSeenAt > 0);
 
     // Machine list HTML shows the machine.

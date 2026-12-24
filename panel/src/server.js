@@ -232,7 +232,7 @@ export function createPanel({
         .split(',')[0]
         .trim();
       const host = req.headers.host || `localhost:${server.address()?.port ?? 8787}`;
-      const wsUrl = `${proto === 'https' ? 'wss' : 'ws'}://${host}/agent/ws`;
+      const wsUrl = `${proto === 'https' ? 'wss' : 'ws'}://${host}/node/ws`;
       const result = exchangeEnrolmentToken(
         db,
         body.token,
@@ -240,7 +240,7 @@ export function createPanel({
           name: body.name,
           hostname: body.hostname ?? null,
           os: body.os ?? null,
-          agentVersion: body.agent_version ?? null,
+          nodeVersion: body.node_version ?? null,
         },
         { now: now(), wsUrl }
       );
@@ -278,7 +278,7 @@ export function createPanel({
 
   server.on('upgrade', (req, socket, head) => {
     const url = new URL(req.url, 'http://localhost');
-    if (url.pathname !== '/agent/ws') {
+    if (url.pathname !== '/node/ws') {
       socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
       socket.destroy();
       return;
@@ -322,7 +322,7 @@ export function createPanel({
         updateMachineInfo(db, machineId, {
           hostname: typeof msg.hostname === 'string' ? msg.hostname : null,
           os: typeof msg.os === 'string' ? msg.os : null,
-          agentVersion: typeof msg.agent_version === 'string' ? msg.agent_version : null,
+          nodeVersion: typeof msg.node_version === 'string' ? msg.node_version : null,
         });
         presence.heartbeat(machineId);
         wsSend(ws, { type: 'hello_ack' });

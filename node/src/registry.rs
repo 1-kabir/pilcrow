@@ -63,7 +63,7 @@ impl ProcessRegistry {
         before != self.processes.len()
     }
 
-    /// Kill still-live processes this agent registered, then clear the registry.
+    /// Kill still-live processes this node registered, then clear the registry.
     /// Uses the recorded process start time to avoid killing a recycled PID.
     pub fn cleanup(&mut self) -> Vec<u32> {
         self.cleanup_with(process_matches, terminate_process)
