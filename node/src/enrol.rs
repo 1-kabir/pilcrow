@@ -1,5 +1,5 @@
 use crate::credentials::{save_credentials, Credentials};
-use crate::{hostname, now_ms, AGENT_VERSION};
+use crate::{hostname, now_ms, NODE_VERSION};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -11,7 +11,7 @@ struct EnrolRequest<'a> {
     name: &'a str,
     hostname: String,
     os: &'a str,
-    agent_version: &'a str,
+    node_version: &'a str,
 }
 
 #[derive(Deserialize)]
@@ -25,13 +25,13 @@ struct EnrolResponse {
 pub fn derive_ws_url(panel_url: &str) -> String {
     let trimmed = panel_url.trim_end_matches('/');
     if let Some(rest) = trimmed.strip_prefix("https://") {
-        format!("wss://{rest}/agent/ws")
+        format!("wss://{rest}/node/ws")
     } else if let Some(rest) = trimmed.strip_prefix("http://") {
-        format!("ws://{rest}/agent/ws")
+        format!("ws://{rest}/node/ws")
     } else if trimmed.starts_with("ws://") || trimmed.starts_with("wss://") {
-        format!("{trimmed}/agent/ws")
+        format!("{trimmed}/node/ws")
     } else {
-        format!("ws://{trimmed}/agent/ws")
+        format!("ws://{trimmed}/node/ws")
     }
 }
 
@@ -51,7 +51,7 @@ pub async fn enroll(
         name,
         hostname: hostname(),
         os: std::env::consts::OS,
-        agent_version: AGENT_VERSION,
+        node_version: NODE_VERSION,
     };
     let response = client
         .post(format!("{base}/api/enrol"))
@@ -97,19 +97,19 @@ mod tests {
     fn derives_ws_url_from_panel_url() {
         assert_eq!(
             derive_ws_url("http://localhost:8787"),
-            "ws://localhost:8787/agent/ws"
+            "ws://localhost:8787/node/ws"
         );
         assert_eq!(
             derive_ws_url("http://localhost:8787/"),
-            "ws://localhost:8787/agent/ws"
+            "ws://localhost:8787/node/ws"
         );
         assert_eq!(
             derive_ws_url("https://panel.example.com"),
-            "wss://panel.example.com/agent/ws"
+            "wss://panel.example.com/node/ws"
         );
         assert_eq!(
             derive_ws_url("wss://panel.example.com"),
-            "wss://panel.example.com/agent/ws"
+            "wss://panel.example.com/node/ws"
         );
     }
 }

@@ -41,7 +41,7 @@ export function listEnrolmentTokens(db) {
 export function exchangeEnrolmentToken(
   db,
   token,
-  { name, hostname = null, os = null, agentVersion = null } = {},
+  { name, hostname = null, os = null, nodeVersion = null } = {},
   { now = Date.now(), wsUrl = null } = {}
 ) {
   if (typeof token !== 'string' || !token || typeof name !== 'string' || !name.trim()) {
@@ -72,9 +72,9 @@ export function exchangeEnrolmentToken(
     }
     db.prepare(
       `INSERT INTO machines
-         (id, name, key_hash, hostname, os, agent_version, created_at, last_seen_at, online)
+         (id, name, key_hash, hostname, os, node_version, created_at, last_seen_at, online)
        VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 0)`
-    ).run(machineId, machineName, hashSecret(machineKey), hostname, os, agentVersion, now);
+    ).run(machineId, machineName, hashSecret(machineKey), hostname, os, nodeVersion, now);
     db.exec('COMMIT');
   } catch (err) {
     db.exec('ROLLBACK');
@@ -102,14 +102,14 @@ export function validateMachineKey(db, machineId, key) {
   return { id: row.id, name: row.name };
 }
 
-export function updateMachineInfo(db, machineId, { hostname, os, agentVersion } = {}) {
+export function updateMachineInfo(db, machineId, { hostname, os, nodeVersion } = {}) {
   db.prepare(
     `UPDATE machines SET
        hostname = COALESCE(?, hostname),
        os = COALESCE(?, os),
-       agent_version = COALESCE(?, agent_version)
+       node_version = COALESCE(?, node_version)
      WHERE id = ?`
-  ).run(hostname ?? null, os ?? null, agentVersion ?? null, machineId);
+  ).run(hostname ?? null, os ?? null, nodeVersion ?? null, machineId);
 }
 
 export function revokeMachine(db, machineId) {
@@ -125,7 +125,7 @@ export function getMachine(db, machineId) {
     name: row.name,
     hostname: row.hostname,
     os: row.os,
-    agentVersion: row.agent_version,
+    nodeVersion: row.node_version,
     createdAt: row.created_at,
     lastSeenAt: row.last_seen_at,
     online: Boolean(row.online),

@@ -1,16 +1,16 @@
 [package]
-name = "pilcrow-agent"
+name = "pilcrow-node"
 version = "0.1.0"
 edition = "2021"
-description = "Pilcrow machine agent: dial-out node for the Pilcrow panel"
+description = "Pilcrow machine node: dial-out node for the Pilcrow panel"
 license = "GPL-3.0-or-later"
 
 [lib]
-name = "pilcrow_agent"
+name = "pilcrow_node"
 path = "src/lib.rs"
 
 [[bin]]
-name = "pilcrow-agent"
+name = "pilcrow-node"
 path = "src/main.rs"
 
 [dependencies]

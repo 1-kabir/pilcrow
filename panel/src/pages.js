@@ -89,7 +89,7 @@ export function machineRows(machines) {
         <td><strong>${escapeHtml(m.name)}</strong><br><span class="muted">${escapeHtml(m.hostname || '')} ${escapeHtml(m.os || '')}</span></td>
         <td>${status}</td>
         <td>${lastSeen}</td>
-        <td>${escapeHtml(m.agentVersion || '—')}</td>
+        <td>${escapeHtml(m.nodeVersion || '—')}</td>
         <td><button class="danger" type="button" data-revoke="${escapeHtml(m.id)}">Revoke</button></td>
       </tr>`;
     })
@@ -103,7 +103,7 @@ export function machinesPage(user, machines) {
     `<div class="card">
       <h2>Machines</h2>
       <table>
-        <thead><tr><th>Machine</th><th>Status</th><th>Last seen</th><th>Agent</th><th></th></tr></thead>
+        <thead><tr><th>Machine</th><th>Status</th><th>Last seen</th><th>Node</th><th></th></tr></thead>
         <tbody id="machines-rows">${machineRows(machines)}</tbody>
       </table>
     </div>
@@ -142,7 +142,7 @@ export function machinesPage(user, machines) {
             '<td><strong>' + escapeHtml(m.name) + '</strong><br><span class="muted">' + escapeHtml(m.hostname || '') + ' ' + escapeHtml(m.os || '') + '</span></td>' +
             '<td>' + (m.online ? '<span class="badge online">online</span>' : '<span class="badge offline">offline</span>') + '</td>' +
             '<td>' + fmtLastSeen(m.lastSeenAt) + '</td>' +
-            '<td>' + escapeHtml(m.agentVersion || '—') + '</td>' +
+            '<td>' + escapeHtml(m.nodeVersion || '—') + '</td>' +
             '<td><button class="danger" type="button" data-revoke="' + escapeHtml(m.id) + '">Revoke</button></td>' +
             '</tr>').join('');
         } catch {}
@@ -150,7 +150,7 @@ export function machinesPage(user, machines) {
       document.addEventListener('click', async (ev) => {
         const btn = ev.target.closest('[data-revoke]');
         if (!btn) return;
-        if (!confirm('Revoke this machine key? The agent will be disconnected.')) return;
+        if (!confirm('Revoke this machine key? The node will be disconnected.')) return;
         await fetch('/api/machines/' + encodeURIComponent(btn.dataset.revoke), { method: 'DELETE' });
         refresh();
       });
@@ -160,7 +160,7 @@ export function machinesPage(user, machines) {
 }
 
 export function tokenPage(user, token, expiresAt) {
-  const command = `pilcrow-agent enroll --panel ${escapeHtml('https://your-panel-host')} --token ${escapeHtml(token)} --name <machine-name>`;
+  const command = `pilcrow-node enroll --panel ${escapeHtml('https://your-panel-host')} --token ${escapeHtml(token)} --name <machine-name>`;
   return layout(
     'Enrolment token',
     user,

@@ -25,8 +25,8 @@ test('one-time enrolment token: create, exchange once, reject reuse', () => {
   const first = exchangeEnrolmentToken(
     db,
     created.token,
-    { name: 'Laptop', hostname: 'lap', os: 'linux', agentVersion: '0.1.0' },
-    { now: now + 1000, wsUrl: 'ws://panel/agent/ws' }
+    { name: 'Laptop', hostname: 'lap', os: 'linux', nodeVersion: '0.1.0' },
+    { now: now + 1000, wsUrl: 'ws://panel/node/ws' }
   );
   assert.equal(first.ok, true);
   assert.match(first.machine.id, /^m_/);

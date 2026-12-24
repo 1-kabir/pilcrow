@@ -1,7 +1,7 @@
 use crate::backoff::Backoff;
 use crate::credentials::Credentials;
-use crate::protocol::{AgentMessage, PanelMessage};
-use crate::{hostname, now_ms, registry, AGENT_VERSION};
+use crate::protocol::{NodeMessage, PanelMessage};
+use crate::{hostname, now_ms, registry, NODE_VERSION};
 use anyhow::{anyhow, Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use std::path::Path;
@@ -26,19 +26,19 @@ pub async fn run(creds: &Credentials, state_dir: &Path) -> Result<()> {
     loop {
         let result = tokio::select! {
             _ = &mut shutdown => {
-                eprintln!("agent shutting down");
+                eprintln!("node shutting down");
                 break;
             }
             res = connect_and_serve(creds, &mut backoff) => res,
         };
         if let Err(err) = result {
-            eprintln!("agent connection ended: {err:#}");
+            eprintln!("node connection ended: {err:#}");
         }
         let delay = backoff.next_delay();
         eprintln!("reconnecting in {}ms (attempt {})", delay.as_millis(), backoff.attempt());
         tokio::select! {
             _ = &mut shutdown => {
-                eprintln!("agent shutting down");
+                eprintln!("node shutting down");
                 break;
             }
             _ = tokio::time::sleep(delay) => {}
@@ -71,12 +71,12 @@ async fn connect_and_serve(creds: &Credentials, backoff: &mut Backoff) -> Result
         .await
         .with_context(|| format!("connecting to {}", creds.ws_url))?;
     backoff.reset();
-    eprintln!("agent connected to {}", creds.ws_url);
+    eprintln!("node connected to {}", creds.ws_url);
 
     let (mut write, mut read) = ws.split();
 
-    let hello = AgentMessage::Hello {
-        agent_version: AGENT_VERSION.to_string(),
+    let hello = NodeMessage::Hello {
+        node_version: NODE_VERSION.to_string(),
         hostname: hostname(),
         os: std::env::consts::OS.to_string(),
     };
@@ -129,7 +129,7 @@ async fn connect_and_serve(creds: &Credentials, backoff: &mut Backoff) -> Result
                         stale_after.as_millis()
                     ));
                 }
-                let heartbeat = AgentMessage::Heartbeat { ts: now_ms() };
+                let heartbeat = NodeMessage::Heartbeat { ts: now_ms() };
                 write
                     .send(Message::Text(serde_json::to_string(&heartbeat)?.into()))
                     .await

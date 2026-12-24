@@ -1,4 +1,4 @@
-/agent/target/
+/node/target/
 /panel/node_modules/
 /panel/data/
 *.tmp
