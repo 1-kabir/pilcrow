@@ -1,0 +1,5 @@
+/agent/target/
+/panel/node_modules/
+/panel/data/
+*.tmp
+.DS_Store
