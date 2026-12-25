@@ -22,6 +22,7 @@ import {
 } from './tokens.js';
 import { Presence } from './presence.js';
 import { TerminalHub } from './terminals.js';
+import { SystemHub, SystemError } from './system.js';
 import {
   FileHub,
   FileError,
@@ -135,6 +136,34 @@ function sendFileError(res, err) {
     message: err?.message ?? 'file error',
     path: err?.extra?.path ?? null,
     expected_offset: err?.extra?.expected_offset ?? null,
+  });
+}
+
+const SYSTEM_ERROR_STATUS = {
+  machine_not_found: 404,
+  machine_offline: 503,
+  timeout: 504,
+  invalid_request: 400,
+  confirmation_required: 400,
+  too_large: 413,
+  subscription_not_found: 404,
+  not_subscribed: 409,
+  process_exited: 409,
+  self_tree_blocked: 403,
+  permission_denied: 403,
+  kill_not_verified: 500,
+  kill_failed: 500,
+  kill_not_supported: 501,
+};
+
+function sendSystemError(res, err) {
+  const code = err?.code || 'internal_error';
+  const status = SYSTEM_ERROR_STATUS[code] || 500;
+  sendJson(res, status, {
+    error: code,
+    code,
+    message: err?.message ?? 'system error',
+    pid: err?.extra?.pid ?? null,
   });
 }
 
@@ -285,12 +314,17 @@ export function createPanel({
   heartbeatIntervalMs = Number(process.env.PILCROW_HEARTBEAT_INTERVAL_MS || 10_000),
   sweepIntervalMs = Number(process.env.PILCROW_SWEEP_INTERVAL_MS || 5_000),
   sessionTtlMs = DEFAULT_SESSION_TTL_MS,
+  systemStaleAfterMs,
   now = () => Date.now(),
 } = {}) {
   if (!db) throw new Error('createPanel requires a db');
   const presence = new Presence(db, { offlineAfterMs, now });
   const terminals = new TerminalHub(db, { now });
   const files = new FileHub({ now });
+  const system = new SystemHub({
+    now,
+    ...(systemStaleAfterMs !== undefined ? { staleAfterMs: systemStaleAfterMs } : {}),
+  });
   const wss = new WebSocketServer({ noServer: true });
   const browserWss = new WebSocketServer({ noServer: true });
 
@@ -690,6 +724,118 @@ export function createPanel({
     return sendJson(res, 404, { error: 'not_found' });
   }
 
+  async function handleSystemRequest(req, res, url, method) {
+    const pathname = url.pathname;
+    const requireMachineId = (id) => {
+      if (!id || typeof id !== 'string') {
+        throw new SystemError('invalid_request', 'machine_id required');
+      }
+      const machine = getMachine(db, id);
+      if (!machine) throw new SystemError('machine_not_found', `unknown machine: ${id}`);
+      return id;
+    };
+
+    if (pathname === '/api/system/metrics' && method === 'GET') {
+      const machineId = requireMachineId(url.searchParams.get('machine_id'));
+      const machine = getMachine(db, machineId);
+      return sendJson(
+        res,
+        200,
+        system.snapshot(machineId, { lastSeenMs: machine?.last_seen_at ?? null })
+      );
+    }
+
+    if (pathname === '/api/system/history' && method === 'GET') {
+      const machineId = requireMachineId(url.searchParams.get('machine_id'));
+      const sinceRaw = url.searchParams.get('since_ms');
+      let sinceMs = null;
+      if (sinceRaw !== null && sinceRaw !== '') {
+        sinceMs = Number(sinceRaw);
+        if (!Number.isFinite(sinceMs)) {
+          throw new SystemError('invalid_request', 'since_ms must be a number');
+        }
+      }
+      return sendJson(res, 200, system.historyFor(machineId, sinceMs));
+    }
+
+    if (pathname === '/api/system/subscribe' && method === 'POST') {
+      const body = await readJsonBody(req);
+      const machineId = requireMachineId(body.machine_id);
+      let intervalMs = null;
+      if (body.interval_ms !== undefined && body.interval_ms !== null) {
+        if (
+          typeof body.interval_ms !== 'number' ||
+          !Number.isFinite(body.interval_ms) ||
+          body.interval_ms <= 0
+        ) {
+          throw new SystemError('invalid_request', 'interval_ms must be a positive number');
+        }
+        intervalMs = body.interval_ms;
+      }
+      return sendJson(res, 200, await system.subscribe(machineId, intervalMs));
+    }
+
+    if (
+      (pathname === '/api/system/unsubscribe' && method === 'POST') ||
+      (pathname === '/api/system/subscribe' && method === 'DELETE')
+    ) {
+      let subscriptionId;
+      if (method === 'DELETE') {
+        subscriptionId = url.searchParams.get('subscription_id');
+      } else {
+        const body = await readJsonBody(req);
+        subscriptionId = body.subscription_id;
+      }
+      if (typeof subscriptionId !== 'string' || !subscriptionId) {
+        throw new SystemError('invalid_request', 'subscription_id required');
+      }
+      return sendJson(res, 200, system.unsubscribe(subscriptionId));
+    }
+
+    if (pathname === '/api/system/processes' && method === 'GET') {
+      const machineId = requireMachineId(url.searchParams.get('machine_id'));
+      const limitRaw = url.searchParams.get('limit');
+      let limit = null;
+      if (limitRaw !== null && limitRaw !== '') {
+        limit = Number(limitRaw);
+        if (!Number.isSafeInteger(limit) || limit <= 0) {
+          throw new SystemError('invalid_request', 'limit must be a positive integer');
+        }
+      }
+      const search = url.searchParams.get('search');
+      return sendJson(
+        res,
+        200,
+        await system.listProcesses(machineId, {
+          sort: url.searchParams.get('sort') || 'cpu',
+          order: url.searchParams.get('order') || '',
+          search: search || null,
+          limit,
+        })
+      );
+    }
+
+    if (pathname === '/api/system/kill' && method === 'POST') {
+      const body = await readJsonBody(req);
+      const machineId = requireMachineId(body.machine_id);
+      const pid = body.pid;
+      if (!Number.isSafeInteger(pid) || pid <= 0) {
+        throw new SystemError('invalid_request', 'pid must be a positive integer');
+      }
+      return sendJson(
+        res,
+        200,
+        await system.kill(machineId, {
+          pid,
+          force: Boolean(body.force),
+          confirm: body.confirm === true,
+        })
+      );
+    }
+
+    return sendJson(res, 404, { error: 'not_found' });
+  }
+
   async function handleRequest(req, res) {
     const url = new URL(req.url, 'http://localhost');
     const pathname = url.pathname;
@@ -758,6 +904,22 @@ export function createPanel({
       return sendHtml(res, 200, tokenPage(user, created.token, created.expiresAt));
     }
 
+    if (pathname.startsWith('/api/system')) {
+      const { user } = sessionFromReq(req);
+      if (!user) return sendJson(res, 401, { error: 'unauthorized' });
+      try {
+        return await handleSystemRequest(req, res, url, method);
+      } catch (err) {
+        if (res.headersSent) {
+          console.error('system request error after headers:', err);
+          if (!res.writableEnded) res.end();
+          return;
+        }
+        if (!(err instanceof SystemError)) console.error('system request error:', err);
+        return sendSystemError(res, err);
+      }
+    }
+
     if (pathname.startsWith('/api/files')) {
       const { user } = sessionFromReq(req);
       if (!user) return sendJson(res, 401, { error: 'unauthorized' });
@@ -787,6 +949,7 @@ export function createPanel({
       const revoked = revokeMachine(db, id);
       if (!revoked) return sendJson(res, 404, { error: 'not_found' });
       terminals.revokeMachine(id);
+      system.revokeMachine(id);
       presence.closeAll(id);
       return sendJson(res, 200, { ok: true });
     }
@@ -911,6 +1074,7 @@ export function createPanel({
     presence.attach(machineId, ws);
     terminals.attachNode(machineId, ws);
     files.attachNode(machineId, ws);
+    system.attachNode(machineId, ws);
     wsSend(ws, {
       type: 'welcome',
       machine_id: machineId,
@@ -939,6 +1103,13 @@ export function createPanel({
         terminals.handleNodeMessage(machineId, ws, msg);
         return;
       }
+      if (
+        typeof msg.type === 'string' &&
+        (msg.type.startsWith('system_') || msg.type.startsWith('process_'))
+      ) {
+        system.handleNodeMessage(machineId, ws, msg);
+        return;
+      }
       if (msg.type === 'heartbeat') {
         presence.heartbeat(machineId);
         wsSend(ws, { type: 'heartbeat_ack', ts: msg.ts ?? now() });
@@ -958,6 +1129,7 @@ export function createPanel({
     ws.on('close', () => {
       files.detachNode(machineId, ws);
       terminals.detachNode(machineId, ws);
+      system.detachNode(machineId, ws);
       presence.detach(machineId, ws);
     });
     ws.on('error', () => {});
@@ -1006,6 +1178,7 @@ export function createPanel({
   function close() {
     clearInterval(sweepTimer);
     files.closeAll();
+    system.closeAll();
     for (const ws of [...wss.clients, ...browserWss.clients]) {
       try {
         ws.terminate();
@@ -1020,7 +1193,7 @@ export function createPanel({
     });
   }
 
-  return { server, wss, browserWss, presence, terminals, files, db, listen, close, heartbeatIntervalMs };
+  return { server, wss, browserWss, presence, terminals, files, system, db, listen, close, heartbeatIntervalMs };
 }
 
 async function main() {

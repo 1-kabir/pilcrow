@@ -1,0 +1,21 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.07s
+     Running unittests src/lib.rs (target/debug/build/pilcrow-node/3ef2322304f8d601/out/pilcrow_node-3ef2322304f8d601)
+
+running 1 test
+cpu: sampler=0.71% /proc/stat=0.00%
+memory: sampler total=4100812800 used=595861504 /proc/meminfo total=4100812800 used=595730432 (total diff 0.000%, used diff 0.1MB)
+uptime: sampler=13612s /proc/uptime=13612s
+network: sampler rx=301869640 tx=99724506 /proc/net/dev rx=301869640 tx=99724506 delta_before_rx=301869640 delta_before_tx=99724506
+disk /: sampler total=10464022528 avail=10442690560 statvfs total=10464022528 avail=10442690560
+disk /.agent37: sampler total=234594304 avail=37060608 statvfs total=234594304 avail=37060608
+disk /workspace: sampler total=8350298112 avail=5268938752 statvfs total=8350298112 avail=5268938752
+test system::tests::linux_metrics_match_os_tools_within_5_percent ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 71 filtered out; finished in 0.70s
+
+     Running unittests src/main.rs (target/debug/build/pilcrow-node/c5cce6c4187ab72e/out/pilcrow_node-c5cce6c4187ab72e)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

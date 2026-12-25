@@ -1,0 +1,35 @@
+
+> pilcrow-panel@0.1.0 test
+> node --test test/*.test.js
+
+✔ password hashing and verification (88.229474ms)
+✔ panel login and session lifecycle (73.884791ms)
+✔ files API: auth, machine checks, CRUD relay, error mapping (183.795837ms)
+✔ download honours HTTP Range through the relay and never inlines unsafe types (164.132213ms)
+✔ chunked upload relays progress and stays honest when the machine drops (220.680481ms)
+✔ folder zip streams in chunks and closes the node transfer (143.930208ms)
+✔ presence: online on connect/heartbeat, offline after heartbeat staleness (2.479242ms)
+✔ presence: disconnect marks offline immediately but keeps last seen (1.217376ms)
+✔ isStale handles never-seen and threshold boundaries (0.347942ms)
+✔ closeAll revokes active sockets and marks offline (0.662903ms)
+✔ panel end-to-end: login, enrolment, websocket heartbeat and offline transition (647.16843ms)
+✔ system metrics/process/kill relay, stale semantics, offline cache and reconnect resubscribe (466.240434ms)
+✔ system history keeps five minutes bounded, and subscriptions are refcounted (344.081114ms)
+✔ panel terminal relay: create, attach, scrollback, binary output/input, resize, key, exit, close (265.343509ms)
+✔ session persists across panel browser disconnect and machine offline; explicit close is the only delete (294.364708ms)
+✔ session rename, scrollback request delivery and cap error pass-through (209.241018ms)
+✔ node restart reports lost sessions honestly and clears stale cache rows (177.597928ms)
+✔ terminal binary frame encoding is bounded and rejects unknown frames (0.643463ms)
+✔ terminal websocket requires panel login and a known machine (133.074914ms)
+✔ one-time enrolment token: create, exchange once, reject reuse (2.209317ms)
+✔ expired token is rejected and stays unused (0.833845ms)
+✔ unknown token and malformed enrolment requests are rejected (1.027011ms)
+✔ per-machine key validation and revocation (0.712755ms)
+ℹ tests 23
+ℹ suites 0
+ℹ pass 23
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 3877.179062

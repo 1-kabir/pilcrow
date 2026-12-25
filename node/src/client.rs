@@ -6,12 +6,14 @@ use crate::protocol::{
     FRAME_OUTPUT, FRAME_SCROLLBACK,
 };
 use crate::registry;
+use crate::system::{SystemService, SystemSession};
 use crate::terminal::{TerminalEvent, TerminalManager};
 use crate::{hostname, now_ms, DEFAULT_SCROLLBACK_LINES, NODE_VERSION};
 use anyhow::{anyhow, Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -37,6 +39,9 @@ pub async fn run(creds: &Credentials, state_dir: &Path) -> Result<()> {
         DEFAULT_SCROLLBACK_LINES,
         Some(state_dir.to_path_buf()),
     );
+    // System metrics/process sampling is lazy: nothing runs unless a panel
+    // subscription is active.
+    let system = Arc::new(SystemService::new());
     let mut backoff = Backoff::new(BACKOFF_BASE_MS, BACKOFF_MAX_MS);
     let shutdown = tokio::signal::ctrl_c();
     tokio::pin!(shutdown);
@@ -47,7 +52,7 @@ pub async fn run(creds: &Credentials, state_dir: &Path) -> Result<()> {
                 eprintln!("node shutting down");
                 break;
             }
-            res = connect_and_serve(creds, &mut backoff, &terminals, state_dir) => res,
+            res = connect_and_serve(creds, &mut backoff, &terminals, &system, state_dir) => res,
         };
         if let Err(err) = result {
             eprintln!("node connection ended: {err:#}");
@@ -74,6 +79,7 @@ async fn connect_and_serve(
     creds: &Credentials,
     backoff: &mut Backoff,
     terminals: &TerminalManager,
+    system: &Arc<SystemService>,
     state_dir: &Path,
 ) -> Result<()> {
     let mut request = creds
@@ -194,6 +200,7 @@ async fn connect_and_serve(
     });
 
     let mut attach_tasks: HashMap<u32, JoinHandle<()>> = HashMap::new();
+    let mut system_session = SystemSession::new();
     let mut ticker = tokio::time::interval(heartbeat_interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ticker.tick().await;
@@ -227,6 +234,8 @@ async fn connect_and_serve(
                                     &mut file_conn,
                                     &ws_tx,
                                     &mut attach_tasks,
+                                    system,
+                                    &mut system_session,
                                 );
                             }
                             Err(err) => eprintln!("ignoring unrecognised panel message: {err}"),
@@ -255,6 +264,7 @@ async fn connect_and_serve(
     };
 
     events_task.abort();
+    system_session.stop();
     for (_, task) in attach_tasks {
         task.abort();
     }
@@ -313,6 +323,8 @@ fn handle_panel_message(
     file_conn: &mut FileConnection,
     ws_tx: &mpsc::Sender<Message>,
     attach_tasks: &mut HashMap<u32, JoinHandle<()>>,
+    system: &Arc<SystemService>,
+    system_session: &mut SystemSession,
 ) {
     if files::is_file_message(&msg) {
         for out in files::handle_file_message(msg, file_conn) {
@@ -465,6 +477,81 @@ fn handle_panel_message(
                 }
                 Err(error) => send_terminal_error(ws_tx, None, None, Some(session_id), error),
             }
+        }
+        PanelMessage::SystemSubscribe {
+            request_id,
+            interval_ms,
+        } => {
+            system_session.subscribe(ws_tx.clone(), request_id, interval_ms);
+        }
+        PanelMessage::SystemUnsubscribe { request_id } => {
+            system_session.unsubscribe(ws_tx, request_id);
+        }
+        PanelMessage::ProcessList {
+            request_id,
+            sort,
+            order,
+            search,
+            limit,
+        } => {
+            if !system_session.is_subscribed() {
+                let _ = send_node_message(
+                    ws_tx,
+                    &NodeMessage::SystemError {
+                        request_id,
+                        pid: None,
+                        code: "not_subscribed".to_string(),
+                        message: "process list requires an active system subscription".to_string(),
+                    },
+                );
+            } else {
+                let system = system.clone();
+                let tx = ws_tx.clone();
+                tokio::task::spawn_blocking(move || {
+                    let result = system.process_list(&sort, &order, search.as_deref(), limit);
+                    let _ = send_node_message(
+                        &tx,
+                        &NodeMessage::ProcessListResult {
+                            request_id,
+                            processes: result.processes,
+                            total: result.total,
+                            returned: result.returned,
+                            sampled_at_ms: result.sampled_at_ms,
+                            sort: result.sort,
+                            order: result.order,
+                            search: result.search,
+                        },
+                    );
+                });
+            }
+        }
+        PanelMessage::ProcessKill {
+            request_id,
+            pid,
+            force,
+            confirm,
+        } => {
+            let system = system.clone();
+            let tx = ws_tx.clone();
+            tokio::task::spawn_blocking(move || {
+                let msg = match system.kill(pid, force, confirm) {
+                    Ok(result) => NodeMessage::ProcessKillResult {
+                        request_id,
+                        pid: result.pid,
+                        mode: result.mode,
+                        exited: result.exited,
+                        verified: result.verified,
+                        message: result.message,
+                    },
+                    Err((code, message)) => NodeMessage::SystemError {
+                        request_id,
+                        pid: Some(pid),
+                        code,
+                        message,
+                    },
+                };
+                let _ = send_node_message(&tx, &msg);
+            });
         }
         // File messages are handled before this match.
         _ => {}

@@ -8,6 +8,7 @@ pub mod protocol;
 pub mod registry;
 pub mod scrollback;
 pub mod shell;
+pub mod system;
 pub mod terminal;
 
 use std::path::PathBuf;

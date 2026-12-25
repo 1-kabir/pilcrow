@@ -94,6 +94,81 @@ pub struct LostSession {
     pub reason: String,
 }
 
+/// CPU usage for the machine: aggregate and per-core percentages (0..=100).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SystemCpu {
+    pub aggregate_pct: f32,
+    pub per_core_pct: Vec<f32>,
+    pub cores: u32,
+}
+
+/// RAM and swap. Percentages are relative to `total_bytes` / `swap_total_bytes`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SystemMemory {
+    pub total_bytes: u64,
+    pub used_bytes: u64,
+    pub available_bytes: u64,
+    pub used_pct: f32,
+    pub swap_total_bytes: u64,
+    pub swap_used_bytes: u64,
+    pub swap_used_pct: f32,
+}
+
+/// Usage for one mounted filesystem.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DiskUsage {
+    pub mount: String,
+    pub name: String,
+    pub total_bytes: u64,
+    pub used_bytes: u64,
+    pub available_bytes: u64,
+    pub used_pct: f32,
+    pub removable: bool,
+}
+
+/// Machine-wide network throughput and lifetime byte counters.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct NetworkThroughput {
+    pub rx_bytes_per_sec: u64,
+    pub tx_bytes_per_sec: u64,
+    pub total_received_bytes: u64,
+    pub total_transmitted_bytes: u64,
+    /// Wall time between the two counter samples; rates are divided by this.
+    pub sampled_secs: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SystemOs {
+    pub name: String,
+    pub os_version: String,
+    pub kernel_version: String,
+    pub hostname: String,
+}
+
+/// One system metrics sample. `ts_ms` is the node sample time.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SystemMetrics {
+    pub ts_ms: u64,
+    pub cpu: SystemCpu,
+    pub memory: SystemMemory,
+    pub disks: Vec<DiskUsage>,
+    pub network: NetworkThroughput,
+    pub uptime_secs: u64,
+    pub os: SystemOs,
+    pub node_version: String,
+}
+
+/// One process row for the process list. `cpu_pct` is percent of one core.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ProcessInfo {
+    pub pid: u32,
+    pub name: String,
+    pub user: String,
+    pub cpu_pct: f32,
+    pub memory_bytes: u64,
+    pub parent_pid: Option<u32>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TerminalInfo {
     pub session_id: u32,
@@ -107,7 +182,7 @@ pub struct TerminalInfo {
     pub created_at_ms: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum NodeMessage {
     Hello {
@@ -174,6 +249,52 @@ pub enum NodeMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_id: Option<u32>,
         error: String,
+    },
+    /// Ack for `system_subscribe`; `interval_ms` is the effective (clamped) rate.
+    SystemSubscribed {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        interval_ms: u64,
+    },
+    SystemUnsubscribed {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+    },
+    /// Pushed only while the panel has an active system subscription.
+    SystemMetrics {
+        metrics: SystemMetrics,
+    },
+    ProcessListResult {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        processes: Vec<ProcessInfo>,
+        /// Count after search, before the top-200 cap.
+        total: u32,
+        returned: u32,
+        sampled_at_ms: u64,
+        sort: String,
+        order: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        search: Option<String>,
+    },
+    ProcessKillResult {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        pid: u32,
+        /// "graceful" or "force".
+        mode: String,
+        exited: bool,
+        verified: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+    },
+    SystemError {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pid: Option<u32>,
+        code: String,
+        message: String,
     },
     FileListResult {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -381,6 +502,37 @@ pub enum PanelMessage {
     },
     TerminalScrollback {
         session_id: u32,
+    },
+    SystemSubscribe {
+        #[serde(default)]
+        request_id: Option<String>,
+        #[serde(default)]
+        interval_ms: Option<u64>,
+    },
+    SystemUnsubscribe {
+        #[serde(default)]
+        request_id: Option<String>,
+    },
+    ProcessList {
+        #[serde(default)]
+        request_id: Option<String>,
+        #[serde(default)]
+        sort: String,
+        #[serde(default)]
+        order: String,
+        #[serde(default)]
+        search: Option<String>,
+        #[serde(default)]
+        limit: Option<u32>,
+    },
+    ProcessKill {
+        #[serde(default)]
+        request_id: Option<String>,
+        pid: u32,
+        #[serde(default)]
+        force: bool,
+        #[serde(default)]
+        confirm: bool,
     },
     FileList {
         #[serde(default)]
@@ -696,6 +848,7 @@ mod tests {
         assert!(serde_json::from_str::<NodeMessage>(&json).is_ok());
 
         let frame = encode_file_frame(9, 3, b"chunk");
+        // (system protocol test is below)
         assert_eq!(frame[0], FRAME_FILE_DATA);
         assert_eq!(frame.len(), FILE_FRAME_HEADER_LEN + 5);
         let decoded = decode_file_frame(&frame).unwrap();
@@ -704,5 +857,157 @@ mod tests {
         assert!(decode_file_frame(&[1, 2, 3]).is_none());
         assert!(decode_file_frame(&encode_binary_frame(FRAME_OUTPUT, 1, b"x")).is_none());
         assert!(decode_binary_frame(&frame).is_none());
+    }
+
+    #[test]
+    fn system_and_process_messages_roundtrip() {
+        let sub: PanelMessage = serde_json::from_str(
+            r#"{"type":"system_subscribe","request_id":"s1","interval_ms":2000}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            sub,
+            PanelMessage::SystemSubscribe {
+                request_id: Some("s1".into()),
+                interval_ms: Some(2000)
+            }
+        );
+        let unsub: PanelMessage =
+            serde_json::from_str(r#"{"type":"system_unsubscribe","request_id":"s2"}"#).unwrap();
+        assert_eq!(
+            unsub,
+            PanelMessage::SystemUnsubscribe {
+                request_id: Some("s2".into())
+            }
+        );
+        let list: PanelMessage = serde_json::from_str(
+            r#"{"type":"process_list","request_id":"p1","sort":"memory","order":"desc","search":"ssh","limit":25}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            list,
+            PanelMessage::ProcessList {
+                request_id: Some("p1".into()),
+                sort: "memory".into(),
+                order: "desc".into(),
+                search: Some("ssh".into()),
+                limit: Some(25),
+            }
+        );
+        let kill: PanelMessage = serde_json::from_str(
+            r#"{"type":"process_kill","request_id":"k1","pid":42,"force":true,"confirm":true}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            kill,
+            PanelMessage::ProcessKill {
+                request_id: Some("k1".into()),
+                pid: 42,
+                force: true,
+                confirm: true,
+            }
+        );
+        // confirm defaults to false so a kill message without it is rejected by the node.
+        let kill_no_confirm: PanelMessage =
+            serde_json::from_str(r#"{"type":"process_kill","pid":42}"#).unwrap();
+        assert_eq!(
+            kill_no_confirm,
+            PanelMessage::ProcessKill {
+                request_id: None,
+                pid: 42,
+                force: false,
+                confirm: false,
+            }
+        );
+
+        let metrics = SystemMetrics {
+            ts_ms: 1700000000000,
+            cpu: SystemCpu {
+                aggregate_pct: 12.5,
+                per_core_pct: vec![10.0, 15.0],
+                cores: 2,
+            },
+            memory: SystemMemory {
+                total_bytes: 8_000_000_000,
+                used_bytes: 3_000_000_000,
+                available_bytes: 5_000_000_000,
+                used_pct: 37.5,
+                swap_total_bytes: 1_000_000_000,
+                swap_used_bytes: 0,
+                swap_used_pct: 0.0,
+            },
+            disks: vec![DiskUsage {
+                mount: "/".into(),
+                name: "/dev/sda1".into(),
+                total_bytes: 100_000_000_000,
+                used_bytes: 40_000_000_000,
+                available_bytes: 60_000_000_000,
+                used_pct: 40.0,
+                removable: false,
+            }],
+            network: NetworkThroughput {
+                rx_bytes_per_sec: 1000,
+                tx_bytes_per_sec: 500,
+                total_received_bytes: 1_000_000,
+                total_transmitted_bytes: 500_000,
+                sampled_secs: 2.0,
+            },
+            uptime_secs: 12345,
+            os: SystemOs {
+                name: "Linux".into(),
+                os_version: "6.1".into(),
+                kernel_version: "6.1.0".into(),
+                hostname: "box".into(),
+            },
+            node_version: "0.1.0".into(),
+        };
+        let push = NodeMessage::SystemMetrics {
+            metrics: metrics.clone(),
+        };
+        let json = serde_json::to_string(&push).unwrap();
+        assert!(json.contains(r#""type":"system_metrics""#));
+        assert_eq!(serde_json::from_str::<NodeMessage>(&json).unwrap(), push);
+
+        let result = NodeMessage::ProcessListResult {
+            request_id: Some("p1".into()),
+            processes: vec![ProcessInfo {
+                pid: 42,
+                name: "sshd".into(),
+                user: "root".into(),
+                cpu_pct: 0.5,
+                memory_bytes: 1024,
+                parent_pid: Some(1),
+            }],
+            total: 350,
+            returned: 1,
+            sampled_at_ms: 1700000000000,
+            sort: "cpu".into(),
+            order: "desc".into(),
+            search: None,
+        };
+        let json = serde_json::to_string(&result).unwrap();
+        assert!(!json.contains("search"));
+        assert_eq!(serde_json::from_str::<NodeMessage>(&json).unwrap(), result);
+
+        let kill_result = NodeMessage::ProcessKillResult {
+            request_id: Some("k1".into()),
+            pid: 42,
+            mode: "graceful".into(),
+            exited: false,
+            verified: true,
+            message: Some("still running".into()),
+        };
+        let json = serde_json::to_string(&kill_result).unwrap();
+        assert_eq!(serde_json::from_str::<NodeMessage>(&json).unwrap(), kill_result);
+
+        let err = NodeMessage::SystemError {
+            request_id: Some("k1".into()),
+            pid: Some(42),
+            code: "permission_denied".into(),
+            message: "permission denied".into(),
+        };
+        let json = serde_json::to_string(&err).unwrap();
+        assert!(json.contains(r#""code":"permission_denied""#));
+        assert_eq!(serde_json::from_str::<NodeMessage>(&json).unwrap(), err);
     }
 }
