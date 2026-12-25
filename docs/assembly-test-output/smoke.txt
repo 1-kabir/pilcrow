@@ -1,0 +1,12 @@
+PASS panel listening on ephemeral port 38539 (data dir /tmp/pilcrow-smoke-46VmjM)
+PASS panel /healthz + /readyz report version 0.1.0, protocol 1.0, features
+PASS auth: login cookie, unauth rejected, 15-minute one-time enrolment token issued
+PASS node enrolled and online; node health: version 0.1.0, protocol 1.0, panel compatible
+PASS MCP initialize + tools/list (35 tools) + active work session ws_9fb6eec89438bb0dae3990b3 (14-day TTL)
+PASS terminal relay: PTY terminal 1 typed command and read output
+PASS files relay: save/read/list on the node filesystem
+PASS system info + processes: live CPU/RAM metrics and process list (saw pid 5546)
+PASS browser relay status: /api/browser/status answered from the live node (no browser launched)
+PASS work session archive: cleanup verified, terminal ended
+PASS teardown: panel + node stopped, port 38539 freed, no child process group alive, stray registry clean
+PASS smoke test: all checks passed

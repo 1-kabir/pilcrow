@@ -1,0 +1,3 @@
+post-run hygiene check (date 2026-12-25T15:58:34Z)
+no pilcrow-node or panel server processes alive
+ephemeral bind check ok

@@ -1,0 +1,65 @@
+
+> pilcrow-panel@0.1.0 test
+> node --test test/*.test.js
+
+✔ unified config: sane defaults, env overrides, fail-fast validation (3.762565ms)
+rejected node websocket: protocol_version_mismatch: panel supports 1.0 (major 1), peer offered 2.0. Upgrade panel and node so protocol majors match.
+protocol mismatch for machine m_44e6a8125567e8ed5af24ad6: protocol_version_mismatch: panel supports 1.0 (major 1), peer offered 2.0. Upgrade panel and node so protocol majors match.
+protocol mismatch for machine m_44e6a8125567e8ed5af24ad6: protocol_version_mismatch: panel supports 1.0 (major 1), peer offered none. Upgrade panel and node so protocol majors match.
+✔ panel /healthz + /readyz and protocol mismatch rejection are loud (103.944314ms)
+✔ node exits loudly on protocol 426 instead of retrying silently (15.894849ms)
+✔ run-local script starts panel + node, prints readiness, and stops cleanly (1029.919168ms)
+✔ password hashing and verification (109.69961ms)
+✔ panel login and session lifecycle (144.161372ms)
+✔ browser API relay: detect, launch, locked-profile labels, tabs, navigation, input, quality, errors and offline (505.393711ms)
+✔ browser frames stream to viewer websocket; status pushes, crash, reconnect and relay stop (213.07028ms)
+✔ browser frame relay drops frames for a backed-up viewer and never buffers (0.570365ms)
+✔ files API: auth, machine checks, CRUD relay, error mapping (230.855085ms)
+✔ download honours HTTP Range through the relay and never inlines unsafe types (360.957034ms)
+✔ chunked upload relays progress and stays honest when the machine drops (301.169361ms)
+✔ folder zip streams in chunks and closes the node transfer (195.974039ms)
+✔ integration: real node + panel full flow (enrol, auth, files, system/processes, terminal, fake-CDP browser, MCP work session, main attach) (2596.868951ms)
+file request error after headers: FileError: machine m_0e59c2212b15a07ead1c5641 is offline
+    at offline (file:///workspace/chats/332d482d8e1ca6834c9bd112/panel/src/files.js:67:7)
+    at FileHub.detachNode (file:///workspace/chats/332d482d8e1ca6834c9bd112/panel/src/files.js:78:16)
+    at WebSocket.<anonymous> (file:///workspace/chats/332d482d8e1ca6834c9bd112/panel/src/server.js:1709:13)
+    at WebSocket.emit (node:events:526:24)
+    at WebSocket.emitClose (/workspace/chats/332d482d8e1ca6834c9bd112/panel/node_modules/ws/lib/websocket.js:300:10)
+    at Receiver.receiverOnFinish (/workspace/chats/332d482d8e1ca6834c9bd112/panel/node_modules/ws/lib/websocket.js:1297:20)
+    at Receiver.emit (node:events:514:28)
+    at finish (node:internal/streams/writable:957:10)
+    at node:internal/streams/writable:938:13
+    at process.processTicksAndRejections (node:internal/process/task_queues:90:21) {
+  code: 'machine_offline',
+  extra: {}
+}
+✔ integration failure paths: node drop/reconnect mid-terminal and mid-file-transfer, panel restart with live session, token revocation, stale labels, crash orphan cleanup (5207.634746ms)
+✔ MCP protocol: auth, versioned tool schemas, create session with exact 14-day expiry and distinct ID errors (215.483714ms)
+✔ agent e2e: list machines, file CRUD, terminal type + Ctrl+C + read output, browser launch + screenshot + CDP click; offline + isolation (208.206963ms)
+✔ main-session attach: denied without approval, approved shares live terminal + tab, detach revokes fast, main untouched (239.914785ms)
+✔ work-session archive on node expiry is verified; audit log is bounded; archived cleanup retries on reconnect (289.399233ms)
+✔ presence: online on connect/heartbeat, offline after heartbeat staleness (4.866991ms)
+✔ presence: disconnect marks offline immediately but keeps last seen (2.408674ms)
+✔ isStale handles never-seen and threshold boundaries (0.735084ms)
+✔ closeAll revokes active sockets and marks offline (1.210175ms)
+✔ panel end-to-end: login, enrolment, websocket heartbeat and offline transition (688.327588ms)
+✔ system metrics/process/kill relay, stale semantics, offline cache and reconnect resubscribe (475.138921ms)
+✔ system history keeps five minutes bounded, and subscriptions are refcounted (355.219478ms)
+✔ panel terminal relay: create, attach, scrollback, binary output/input, resize, key, exit, close (261.296075ms)
+✔ session persists across panel browser disconnect and machine offline; explicit close is the only delete (332.209407ms)
+✔ session rename, scrollback request delivery and cap error pass-through (240.136192ms)
+✔ node restart reports lost sessions honestly and clears stale cache rows (185.812931ms)
+✔ terminal binary frame encoding is bounded and rejects unknown frames (0.523407ms)
+✔ terminal websocket requires panel login and a known machine (146.568368ms)
+✔ one-time enrolment token: create, exchange once, reject reuse (4.211487ms)
+✔ expired token is rejected and stays unused (0.928679ms)
+✔ unknown token and malformed enrolment requests are rejected (1.242298ms)
+✔ per-machine key validation and revocation (1.062004ms)
+ℹ tests 36
+ℹ suites 0
+ℹ pass 36
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 15666.054959
