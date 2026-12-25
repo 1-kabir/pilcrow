@@ -157,12 +157,23 @@ test('panel end-to-end: login, enrolment, websocket heartbeat and offline transi
     const ws = await openWs(enrolled.ws_url, {
       'x-pilcrow-machine-id': enrolled.machine_id,
       authorization: `Bearer ${enrolled.machine_key}`,
+      'x-pilcrow-protocol': '1.0',
     });
     const welcome = await waitForMessage(ws, (m) => m.type === 'welcome');
     assert.equal(welcome.machine_id, enrolled.machine_id);
     assert.equal(welcome.heartbeat_interval_ms, 40);
+    assert.equal(welcome.protocol_version, '1.0');
+    assert.equal(welcome.panel_version, '0.1.0');
 
-    ws.send(JSON.stringify({ type: 'hello', hostname: 'ci-host', os: 'linux', node_version: '0.1.0' }));
+    ws.send(
+      JSON.stringify({
+        type: 'hello',
+        hostname: 'ci-host',
+        os: 'linux',
+        node_version: '0.1.0',
+        protocol_version: '1.0',
+      })
+    );
     await waitForMessage(ws, (m) => m.type === 'hello_ack');
 
     ws.send(JSON.stringify({ type: 'heartbeat', ts: 12345 }));

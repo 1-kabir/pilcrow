@@ -1,5 +1,25 @@
 use serde::{Deserialize, Serialize};
 
+/// Node <-> panel WebSocket protocol version. Major must match exactly; a
+/// mismatch fails loudly on both sides instead of degrading silently.
+pub const NODE_PROTOCOL_VERSION: &str = "1.0";
+
+pub fn protocol_major(version: &str) -> Option<&str> {
+    let major = version.trim().split('.').next()?;
+    if !major.is_empty() && major.chars().all(|c| c.is_ascii_digit()) {
+        Some(major)
+    } else {
+        None
+    }
+}
+
+pub fn protocol_compatible(peer_version: &str) -> bool {
+    match (protocol_major(peer_version), protocol_major(NODE_PROTOCOL_VERSION)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
 /// Binary WebSocket frame types for terminal data.
 pub const FRAME_OUTPUT: u8 = 0x01;
 pub const FRAME_INPUT: u8 = 0x02;
@@ -398,6 +418,7 @@ pub enum NodeMessage {
         node_version: String,
         hostname: String,
         os: String,
+        protocol_version: String,
     },
     Heartbeat {
         ts: u64,
@@ -760,6 +781,10 @@ pub enum PanelMessage {
         machine_id: String,
         #[serde(default)]
         heartbeat_interval_ms: Option<u64>,
+        #[serde(default)]
+        protocol_version: Option<String>,
+        #[serde(default)]
+        panel_version: Option<String>,
     },
     HelloAck,
     HeartbeatAck {
@@ -1070,16 +1095,28 @@ mod tests {
             node_version: "0.1.0".into(),
             hostname: "kabir-box".into(),
             os: "linux".into(),
+            protocol_version: NODE_PROTOCOL_VERSION.into(),
         };
         assert_eq!(
             serde_json::to_string(&hello).unwrap(),
-            r#"{"type":"hello","node_version":"0.1.0","hostname":"kabir-box","os":"linux"}"#
+            r#"{"type":"hello","node_version":"0.1.0","hostname":"kabir-box","os":"linux","protocol_version":"1.0"}"#
         );
         let heartbeat = NodeMessage::Heartbeat { ts: 12345 };
         assert_eq!(
             serde_json::to_string(&heartbeat).unwrap(),
             r#"{"type":"heartbeat","ts":12345}"#
         );
+    }
+
+    #[test]
+    fn protocol_compatibility_requires_same_major() {
+        assert!(protocol_compatible("1.0"));
+        assert!(protocol_compatible("1.7"));
+        assert!(!protocol_compatible("2.0"));
+        assert!(!protocol_compatible("0.9"));
+        assert!(!protocol_compatible(""));
+        assert!(!protocol_compatible("none"));
+        assert_eq!(protocol_major("1.2"), Some("1"));
     }
 
     #[test]
@@ -1091,7 +1128,9 @@ mod tests {
             welcome,
             PanelMessage::Welcome {
                 machine_id: "m_1".into(),
-                heartbeat_interval_ms: Some(250)
+                heartbeat_interval_ms: Some(250),
+                protocol_version: None,
+                panel_version: None,
             }
         );
 

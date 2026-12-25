@@ -3,3 +3,5 @@
 /panel/data/
 *.tmp
 .DS_Store
+
+.pilcrow-dev/

@@ -48,7 +48,19 @@ import {
   UPLOAD_ID_RE,
 } from './files.js';
 import { loginPage, machinesPage, tokenPage } from './pages.js';
-import { defaultDbPath, defaultPort, defaultHost } from './config.js';
+import {
+  loadConfig,
+  ConfigError,
+  PANEL_VERSION,
+  PANEL_PROTOCOL_VERSION,
+  PANEL_FEATURES,
+} from './config.js';
+import {
+  PROTOCOL_VERSION,
+  isProtocolCompatible,
+  protocolMismatchMessage,
+} from './protocol.js';
+import { setLogLevel, logInfo, logError, logDebug } from './log.js';
 
 const COOKIE_NAME = 'pilcrow_session';
 const DEFAULT_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -372,6 +384,7 @@ export function createPanel({
   now = () => Date.now(),
 } = {}) {
   if (!db) throw new Error('createPanel requires a db');
+  const startedAt = now();
   const presence = new Presence(db, { offlineAfterMs, now });
   // No node socket is connected in a fresh panel process. Clear any online
   // flag left in the database by a previous process so labels stay honest.
@@ -1277,8 +1290,42 @@ export function createPanel({
     const pathname = url.pathname;
     const method = req.method;
 
-    if (pathname === '/healthz' && method === 'GET') {
-      return sendJson(res, 200, { ok: true });
+    if ((pathname === '/healthz' || pathname === '/readyz') && method === 'GET') {
+      const base = {
+        ok: true,
+        status: 'ok',
+        service: 'pilcrow-panel',
+        version: PANEL_VERSION,
+        protocol_version: PROTOCOL_VERSION,
+        supported_protocol_majors: [PROTOCOL_VERSION.split('.')[0]],
+        started_at: new Date(startedAt).toISOString(),
+        uptime_ms: Math.max(0, now() - startedAt),
+        features: PANEL_FEATURES,
+      };
+      if (pathname === '/healthz') return sendJson(res, 200, base);
+      try {
+        db.prepare('SELECT 1 AS ok').get();
+        const counts = db
+          .prepare(
+            'SELECT COUNT(*) AS total, COALESCE(SUM(CASE WHEN online = 1 THEN 1 ELSE 0 END), 0) AS online FROM machines'
+          )
+          .get();
+        return sendJson(res, 200, {
+          ...base,
+          ready: true,
+          machines: { total: counts.total, online: counts.online },
+        });
+      } catch (err) {
+        return sendJson(res, 503, {
+          ok: false,
+          status: 'unavailable',
+          ready: false,
+          service: 'pilcrow-panel',
+          version: PANEL_VERSION,
+          protocol_version: PROTOCOL_VERSION,
+          error: err?.message ?? 'database unavailable',
+        });
+      }
     }
 
     if (pathname === '/login' && method === 'GET') {
@@ -1356,12 +1403,12 @@ export function createPanel({
         return await handleWorkRequest(req, res, url, method);
       } catch (err) {
         if (res.headersSent) {
-          console.error('work request error after headers:', err);
+          logError('work request error after headers:', err);
           if (!res.writableEnded) res.end();
           return;
         }
         if (!(err instanceof WorkSessionError) && !(err instanceof FileError)) {
-          console.error('work request error:', err);
+          logError('work request error:', err);
         }
         return sendWorkError(res, err);
       }
@@ -1374,11 +1421,11 @@ export function createPanel({
         return await handleBrowserRequest(req, res, url, method);
       } catch (err) {
         if (res.headersSent) {
-          console.error('browser request error after headers:', err);
+          logError('browser request error after headers:', err);
           if (!res.writableEnded) res.end();
           return;
         }
-        if (!(err instanceof BrowserError)) console.error('browser request error:', err);
+        if (!(err instanceof BrowserError)) logError('browser request error:', err);
         return sendBrowserError(res, err);
       }
     }
@@ -1390,11 +1437,11 @@ export function createPanel({
         return await handleSystemRequest(req, res, url, method);
       } catch (err) {
         if (res.headersSent) {
-          console.error('system request error after headers:', err);
+          logError('system request error after headers:', err);
           if (!res.writableEnded) res.end();
           return;
         }
-        if (!(err instanceof SystemError)) console.error('system request error:', err);
+        if (!(err instanceof SystemError)) logError('system request error:', err);
         return sendSystemError(res, err);
       }
     }
@@ -1406,11 +1453,11 @@ export function createPanel({
         return await handleFileRequest(req, res, url, method);
       } catch (err) {
         if (res.headersSent) {
-          console.error('file request error after headers:', err);
+          logError('file request error after headers:', err);
           if (!res.writableEnded) res.end();
           return;
         }
-        if (!(err instanceof FileError)) console.error('file request error:', err);
+        if (!(err instanceof FileError)) logError('file request error:', err);
         return sendFileError(res, err);
       }
     }
@@ -1504,7 +1551,7 @@ export function createPanel({
 
   const server = http.createServer((req, res) => {
     handleRequest(req, res).catch((err) => {
-      console.error('request error:', err);
+      logError('request error:', err);
       if (!res.headersSent) sendJson(res, 500, { error: 'internal_error' });
       else res.end();
     });
@@ -1553,6 +1600,16 @@ export function createPanel({
       socket.destroy();
       return;
     }
+    const offeredProtocol = req.headers['x-pilcrow-protocol'];
+    if (offeredProtocol !== undefined && !isProtocolCompatible(String(offeredProtocol), PROTOCOL_VERSION)) {
+      const message = protocolMismatchMessage(offeredProtocol, PROTOCOL_VERSION);
+      logError(`rejected node websocket: ${message}`);
+      socket.write(
+        `HTTP/1.1 426 Upgrade Required\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ${Buffer.byteLength(message)}\r\nX-Pilcrow-Protocol: ${PROTOCOL_VERSION}\r\n\r\n${message}`
+      );
+      socket.destroy();
+      return;
+    }
     const machineId = req.headers['x-pilcrow-machine-id'];
     const authHeader = String(req.headers['authorization'] || '');
     const key = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
@@ -1576,6 +1633,8 @@ export function createPanel({
       type: 'welcome',
       machine_id: machineId,
       heartbeat_interval_ms: heartbeatIntervalMs,
+      protocol_version: PROTOCOL_VERSION,
+      panel_version: PANEL_VERSION,
     });
     presence.attach(machineId, ws);
     terminals.attachNode(machineId, ws);
@@ -1585,7 +1644,7 @@ export function createPanel({
     // Finish any cleanup for archived work sessions that could not reach this
     // machine while it was offline.
     workSessions.cleanupForMachine(machineId).catch((err) => {
-      console.error('work session cleanup on reconnect failed:', err);
+      logError('work session cleanup on reconnect failed:', err);
     });
 
     ws.on('message', (data, isBinary) => {
@@ -1626,6 +1685,13 @@ export function createPanel({
         presence.heartbeat(machineId);
         wsSend(ws, { type: 'heartbeat_ack', ts: msg.ts ?? now() });
       } else if (msg.type === 'hello') {
+        if (!isProtocolCompatible(msg.protocol_version, PROTOCOL_VERSION)) {
+          const message = protocolMismatchMessage(msg.protocol_version, PROTOCOL_VERSION);
+          logError(`protocol mismatch for machine ${machineId}: ${message}`);
+          wsSend(ws, { type: 'error', code: 'protocol_mismatch', message });
+          ws.close(4002, 'protocol_mismatch');
+          return;
+        }
         updateMachineInfo(db, machineId, {
           hostname: typeof msg.hostname === 'string' ? msg.hostname : null,
           os: typeof msg.os === 'string' ? msg.os : null,
@@ -1703,10 +1769,10 @@ export function createPanel({
     try {
       presence.sweep();
     } catch (err) {
-      console.error('sweep error:', err);
+      logError('sweep error:', err);
     }
     workSessions.sweep().catch((err) => {
-      console.error('work session sweep error:', err);
+      logError('work session sweep error:', err);
     });
   }, sweepIntervalMs);
   sweepTimer.unref();
@@ -1761,32 +1827,67 @@ export function createPanel({
   };
 }
 
+let shuttingDown = false;
 async function main() {
-  const db = openDb(defaultDbPath());
+  let config;
+  try {
+    config = loadConfig();
+  } catch (err) {
+    if (err instanceof ConfigError) {
+      console.error(err.message);
+      process.exit(1);
+    }
+    throw err;
+  }
+  setLogLevel(config.logLevel);
+  const db = openDb(config.dbPath);
   if (!hasAnyUser(db)) {
-    const username = process.env.PILCROW_ADMIN_USER;
-    const password = process.env.PILCROW_ADMIN_PASSWORD;
+    const { adminUser: username, adminPassword: password } = config;
     if (username && password) {
       createUser(db, username, password);
-      console.log(`Created initial panel user ${username}`);
+      logInfo(`Created initial panel user ${username}`);
     } else {
-      console.log(
-        'No panel users yet. Create one with: node src/cli.js add-user <username> <password>'
+      logInfo(
+        'No panel users yet. Create one with: node src/cli.js add-user <username> <password> (or set PILCROW_ADMIN_USER and PILCROW_ADMIN_PASSWORD)'
       );
     }
   }
-  const panel = createPanel({ db });
-  const host = defaultHost();
-  const port = defaultPort();
-  await panel.listen(port, host);
-  console.log(`Pilcrow panel listening on http://${host}:${port}`);
-  const shutdown = async () => {
-    await panel.close();
+  const panel = createPanel({
+    db,
+    offlineAfterMs: config.offlineAfterMs,
+    heartbeatIntervalMs: config.heartbeatIntervalMs,
+    sweepIntervalMs: config.sweepIntervalMs,
+  });
+  const host = config.host;
+  const port = config.port;
+  let bound;
+  try {
+    bound = await panel.listen(port, host);
+  } catch (err) {
     db.close();
+    console.error(`Pilcrow panel could not listen on ${host}:${port}: ${err.message}`);
+    process.exit(1);
+  }
+  logDebug(
+    `config: data_dir=${config.dataDir} db=${config.dbPath} log_level=${config.logLevel}`
+  );
+  logInfo(
+    `Pilcrow panel ${PANEL_VERSION} (protocol ${PANEL_PROTOCOL_VERSION}) listening on http://${host}:${bound.port}`
+  );
+  const shutdown = async (signal) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    logInfo(`panel shutting down (${signal})`);
+    try {
+      await panel.close();
+      db.close();
+    } catch (err) {
+      logError('panel shutdown error:', err);
+    }
     process.exit(0);
   };
-  process.on('SIGINT', shutdown);
-  process.on('SIGTERM', shutdown);
+  process.on('SIGINT', () => shutdown('SIGINT'));
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

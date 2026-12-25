@@ -2,14 +2,18 @@ use crate::backoff::Backoff;
 use crate::browser::{BrowserService, BrowserSession};
 use crate::credentials::Credentials;
 use crate::files::{self, FileConnection, FileOut};
+use crate::health;
 use crate::protocol::{
-    decode_binary_frame, encode_binary_frame, NodeMessage, PanelMessage, FRAME_INPUT,
-    FRAME_OUTPUT, FRAME_SCROLLBACK,
+    decode_binary_frame, encode_binary_frame, protocol_compatible, NodeMessage, PanelMessage,
+    FRAME_INPUT, FRAME_OUTPUT, FRAME_SCROLLBACK, NODE_PROTOCOL_VERSION,
 };
 use crate::registry;
 use crate::system::{SystemService, SystemSession};
 use crate::terminal::{TerminalEvent, TerminalManager};
-use crate::{hostname, now_ms, DEFAULT_SCROLLBACK_LINES, NODE_VERSION};
+use crate::{
+    hostname, log_debug, log_error, log_info, log_warn, now_ms, DEFAULT_SCROLLBACK_LINES,
+    NODE_VERSION,
+};
 use anyhow::{anyhow, Context, Result};
 use futures_util::{SinkExt, StreamExt};
 use std::collections::HashMap;
@@ -41,12 +45,25 @@ impl std::fmt::Display for MachineKeyRevoked {
 
 impl std::error::Error for MachineKeyRevoked {}
 
+/// Fatal protocol mismatch: fail loudly and stop, instead of degrading silently
+/// or retrying forever against an incompatible panel.
+#[derive(Debug)]
+struct ProtocolMismatch(String);
+
+impl std::fmt::Display for ProtocolMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for ProtocolMismatch {}
+
 pub async fn run(creds: &Credentials, state_dir: &Path) -> Result<()> {
     if let Err(err) = registry::cleanup_strays(state_dir) {
-        eprintln!("warning: stray process cleanup failed: {err:#}");
+        log_warn!("warning: stray process cleanup failed: {err:#}");
     }
     if let Err(err) = files::cleanup_zip_tmp(state_dir) {
-        eprintln!("warning: zip temp cleanup failed: {err:#}");
+        log_warn!("warning: zip temp cleanup failed: {err:#}");
     }
     // Terminal sessions live here, outside any panel connection, so they survive
     // panel disconnects and reconnects.
@@ -61,31 +78,77 @@ pub async fn run(creds: &Credentials, state_dir: &Path) -> Result<()> {
     // (or node shutdown) ends a launched browser tree.
     let browser = Arc::new(BrowserService::new(Some(state_dir.to_path_buf())));
     let mut backoff = Backoff::new(BACKOFF_BASE_MS, BACKOFF_MAX_MS);
-    let shutdown = tokio::signal::ctrl_c();
+    let started_at_ms = now_ms();
+    let mut health_state = health::RuntimeHealth::new(
+        std::process::id(),
+        started_at_ms,
+        &creds.panel_url,
+        &creds.ws_url,
+    );
+    if let Err(err) = health::write_health(state_dir, &health_state) {
+        log_warn!("warning: could not write node health file: {err:#}");
+    }
+    #[cfg(unix)]
+    let shutdown = async {
+        let mut term = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(signal) => signal,
+            Err(err) => {
+                log_warn!("warning: could not install SIGTERM handler: {err}");
+                let _ = tokio::signal::ctrl_c().await;
+                return;
+            }
+        };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+        }
+    };
+    #[cfg(not(unix))]
+    let shutdown = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
     tokio::pin!(shutdown);
+    let mut fatal: Option<anyhow::Error> = None;
 
     loop {
         let result = tokio::select! {
             _ = &mut shutdown => {
-                eprintln!("node shutting down");
+                log_info!("node shutting down");
                 break;
             }
-            res = connect_and_serve(creds, &mut backoff, &terminals, &system, &browser, state_dir) => res,
+            res = connect_and_serve(
+                creds,
+                &mut backoff,
+                &terminals,
+                &system,
+                &browser,
+                &mut health_state,
+                state_dir,
+            ) => res,
         };
+        health_state.connected = false;
+        if let Err(err) = health::write_health(state_dir, &health_state) {
+            log_warn!("warning: could not write node health file: {err:#}");
+        }
         if let Err(err) = result {
             if err.downcast_ref::<MachineKeyRevoked>().is_some() {
-                eprintln!(
+                log_error!(
                     "machine key was revoked or rejected by the panel (HTTP 401); stopping reconnect loop"
                 );
                 break;
             }
-            eprintln!("node connection ended: {err:#}");
+            if let Some(mismatch) = err.downcast_ref::<ProtocolMismatch>() {
+                log_error!("protocol mismatch: {}", mismatch.0);
+                fatal = Some(anyhow!("protocol mismatch: {}", mismatch.0));
+                break;
+            }
+            log_error!("node connection ended: {err:#}");
         }
         let delay = backoff.next_delay();
-        eprintln!("reconnecting in {}ms (attempt {})", delay.as_millis(), backoff.attempt());
+        log_info!("reconnecting in {}ms (attempt {})", delay.as_millis(), backoff.attempt());
         tokio::select! {
             _ = &mut shutdown => {
-                eprintln!("node shutting down");
+                log_info!("node shutting down");
                 break;
             }
             _ = tokio::time::sleep(delay) => {}
@@ -95,7 +158,11 @@ pub async fn run(creds: &Credentials, state_dir: &Path) -> Result<()> {
     terminals.close_all();
     browser.shutdown().await;
     if let Err(err) = registry::cleanup_strays(state_dir) {
-        eprintln!("warning: stray process cleanup failed: {err:#}");
+        log_warn!("warning: stray process cleanup failed: {err:#}");
+    }
+    let _ = std::fs::remove_file(health::health_path(state_dir));
+    if let Some(err) = fatal {
+        return Err(err);
     }
     Ok(())
 }
@@ -106,6 +173,7 @@ async fn connect_and_serve(
     terminals: &TerminalManager,
     system: &Arc<SystemService>,
     browser: &Arc<BrowserService>,
+    health_state: &mut health::RuntimeHealth,
     state_dir: &Path,
 ) -> Result<()> {
     let mut request = creds
@@ -122,6 +190,9 @@ async fn connect_and_serve(
         HeaderValue::from_str(&format!("Bearer {}", creds.machine_key))
             .context("invalid authorization header")?,
     );
+    request
+        .headers_mut()
+        .insert("x-pilcrow-protocol", HeaderValue::from_static(NODE_PROTOCOL_VERSION));
 
     let (ws, _response) = match connect_async(request).await {
         Ok(v) => v,
@@ -130,12 +201,19 @@ async fn connect_and_serve(
         {
             return Err(anyhow!(MachineKeyRevoked));
         }
+        Err(tokio_tungstenite::tungstenite::Error::Http(resp))
+            if resp.status().as_u16() == 426 =>
+        {
+            return Err(anyhow!(ProtocolMismatch(format!(
+                "panel rejected node protocol {NODE_PROTOCOL_VERSION} with HTTP 426; upgrade panel and node so protocol majors match"
+            ))));
+        }
         Err(err) => {
             return Err(err).with_context(|| format!("connecting to {}", creds.ws_url));
         }
     };
     backoff.reset();
-    eprintln!("node connected to {}", creds.ws_url);
+    log_info!("node connected to {}", creds.ws_url);
 
     let (mut write, mut read) = ws.split();
     // File transfers (range reads, folder zips) live for this connection only.
@@ -157,27 +235,55 @@ async fn connect_and_serve(
             node_version: NODE_VERSION.to_string(),
             hostname: hostname(),
             os: std::env::consts::OS.to_string(),
+            protocol_version: NODE_PROTOCOL_VERSION.to_string(),
         },
     )?;
 
     let mut heartbeat_interval = Duration::from_millis(DEFAULT_HEARTBEAT_MS);
 
-    // Wait briefly for the welcome frame so we can honour the panel's interval.
+    // Wait briefly for the welcome frame so we can check protocol compatibility
+    // and honour the panel's interval.
     match tokio::time::timeout(Duration::from_secs(5), read.next()).await {
         Ok(Some(Ok(Message::Text(text)))) => {
             match serde_json::from_str::<PanelMessage>(text.as_str()) {
                 Ok(PanelMessage::Welcome {
+                    machine_id,
                     heartbeat_interval_ms,
-                    ..
+                    protocol_version,
+                    panel_version,
                 }) => {
+                    let panel_protocol = protocol_version.unwrap_or_default();
+                    if !protocol_compatible(&panel_protocol) {
+                        writer_task.abort();
+                        let offered = if panel_protocol.is_empty() {
+                            "missing"
+                        } else {
+                            panel_protocol.as_str()
+                        };
+                        return Err(anyhow!(ProtocolMismatch(format!(
+                            "panel protocol version \"{offered}\" is not compatible with node protocol {NODE_PROTOCOL_VERSION}; upgrade panel and node so protocol majors match"
+                        ))));
+                    }
+                    health_state.connected = true;
+                    health_state.panel_version = panel_version.clone();
+                    health_state.panel_protocol_version = Some(panel_protocol);
+                    health_state.connected_at_ms = Some(now_ms());
+                    if let Err(err) = health::write_health(state_dir, health_state) {
+                        log_warn!("warning: could not write node health file: {err:#}");
+                    }
+                    log_info!(
+                        "panel welcomed machine {machine_id} (panel {}, protocol {})",
+                        panel_version.as_deref().unwrap_or("unknown"),
+                        health_state.panel_protocol_version.as_deref().unwrap_or("unknown")
+                    );
                     if let Some(ms) = heartbeat_interval_ms {
                         if ms >= 50 {
                             heartbeat_interval = Duration::from_millis(ms);
                         }
                     }
                 }
-                Ok(other) => eprintln!("ignoring non-welcome greeting frame: {other:?}"),
-                Err(err) => eprintln!("ignoring unexpected greeting frame: {err}"),
+                Ok(other) => log_warn!("ignoring non-welcome greeting frame: {other:?}"),
+                Err(err) => log_warn!("ignoring unexpected greeting frame: {err}"),
             }
         }
         Ok(Some(Ok(Message::Close(_)))) | Ok(None) => {
@@ -189,7 +295,12 @@ async fn connect_and_serve(
             writer_task.abort();
             return Err(anyhow!("websocket error during handshake: {err}"));
         }
-        Err(_) => eprintln!("warning: no welcome frame received, using default heartbeat interval"),
+        Err(_) => {
+            writer_task.abort();
+            return Err(anyhow!(ProtocolMismatch(
+                "panel did not send a protocol welcome frame; upgrade panel and node so protocol versions match".to_string()
+            )));
+        }
     }
 
     // Tell the panel which sessions already exist (including after a reconnect).
@@ -283,7 +394,7 @@ async fn connect_and_serve(
                                     &browser_session,
                                 );
                             }
-                            Err(err) => eprintln!("ignoring unrecognised panel message: {err}"),
+                            Err(err) => log_warn!("ignoring unrecognised panel message: {err}"),
                         }
                     }
                     Some(Ok(Message::Binary(data))) => {
@@ -300,6 +411,11 @@ async fn connect_and_serve(
                         if let Some(cf) = frame {
                             if u16::from(cf.code) == 4001 {
                                 break Err(anyhow!(MachineKeyRevoked));
+                            }
+                            if u16::from(cf.code) == 4002 {
+                                break Err(anyhow!(ProtocolMismatch(
+                                    "panel rejected node hello (close 4002): protocol_version_mismatch".to_string()
+                                )));
                             }
                         }
                         break Err(anyhow!("panel closed connection"));
@@ -401,10 +517,10 @@ fn handle_panel_message(
     };
     match msg {
         PanelMessage::Welcome { machine_id, .. } => {
-            eprintln!("panel welcomed machine {machine_id}");
+            log_debug!("panel welcomed machine {machine_id}");
         }
         PanelMessage::HelloAck | PanelMessage::HeartbeatAck { .. } => {}
-        PanelMessage::Error { message } => eprintln!("panel reported error: {message}"),
+        PanelMessage::Error { message } => log_error!("panel reported error: {message}"),
         PanelMessage::TerminalCreate {
             request_id,
             name,
