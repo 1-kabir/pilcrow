@@ -16,7 +16,7 @@ test('one-time enrolment token: create, exchange once, reject reuse', () => {
   const created = createEnrolmentToken(db, { label: 'laptop', now });
 
   assert.match(created.token, /^pc_enr_/);
-  assert.equal(created.expiresAt, now + 24 * 60 * 60 * 1000);
+  assert.equal(created.expiresAt, now + 15 * 60 * 1000);
   // Plaintext token must not be stored in SQLite.
   const stored = db.prepare('SELECT token_hash FROM enrol_tokens WHERE id = ?').get(created.id);
   assert.notEqual(stored.token_hash, created.token);

@@ -363,8 +363,8 @@ function parseRangeHeader(header, size) {
 
 export function createPanel({
   db,
-  offlineAfterMs = Number(process.env.PILCROW_OFFLINE_AFTER_MS || 30_000),
-  heartbeatIntervalMs = Number(process.env.PILCROW_HEARTBEAT_INTERVAL_MS || 10_000),
+  offlineAfterMs = Number(process.env.PILCROW_OFFLINE_AFTER_MS || 45_000),
+  heartbeatIntervalMs = Number(process.env.PILCROW_HEARTBEAT_INTERVAL_MS || 15_000),
   sweepIntervalMs = Number(process.env.PILCROW_SWEEP_INTERVAL_MS || 5_000),
   sessionTtlMs = DEFAULT_SESSION_TTL_MS,
   systemStaleAfterMs,
@@ -1331,7 +1331,7 @@ export function createPanel({
       const raw = await readBody(req);
       const body = parseBody(req, raw);
       if (!body) return sendHtml(res, 400, loginPage('Bad request'));
-      const hours = Math.min(Math.max(Number(body.ttl_hours) || 24, 1), 720);
+      const hours = Math.min(Math.max(Number(body.ttl_hours) || 0.25, 0.01), 720);
       const created = createEnrolmentToken(db, {
         label: body.label ? String(body.label).slice(0, 80) : null,
         ttlMs: hours * 60 * 60 * 1000,

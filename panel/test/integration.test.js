@@ -1238,6 +1238,21 @@ test('integration failure paths: node drop/reconnect mid-terminal and mid-file-t
     for (const pid of registeredPids) assert.equal(isAlive(pid), false);
     assert.ok(!isAlive(orphanChildPid));
     assert.ok(!isAlive(crashBrowserPid));
+
+    // Feature-01 revocation contract: a revoked machine key stops the reconnect
+    // loop and exits with a clear log line instead of retrying forever.
+    const proc3 = h.startNode();
+    await waitFor(() => h.panel.terminals.isOnline(machineId), 10_000, 'node online before revoke');
+    const logStart = h.nodeLogs.length;
+    const revokeRes = await h.api('DELETE', `/api/machines/${machineId}`);
+    assert.equal(revokeRes.status, 200);
+    await waitFor(() => proc3.exitCode !== null || proc3.signalCode !== null, 5000, 'revoked node exits');
+    assert.equal(proc3.exitCode, 0, 'revoked node exits cleanly after local cleanup');
+    const revokeLog = h.nodeLogs.slice(logStart).join('');
+    assert.match(revokeLog, /revoked or rejected/);
+    assert.doesNotMatch(revokeLog, /reconnecting in/);
+    const machinesAfterRevoke = (await h.apiJson('GET', '/api/machines')).body.machines;
+    assert.equal(machinesAfterRevoke.length, 0);
   } finally {
     if (straySleepPid && isAlive(straySleepPid)) {
       try {

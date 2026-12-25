@@ -1,7 +1,8 @@
 import crypto from 'node:crypto';
 import { hashSecret, newSecret } from './auth.js';
 
-const DEFAULT_TOKEN_TTL_MS = 24 * 60 * 60 * 1000;
+/** Spec pilcrow-01: enrolment token expires 15 minutes after issue. */
+const DEFAULT_TOKEN_TTL_MS = 15 * 60 * 1000;
 
 function newId(prefix) {
   return `${prefix}_${crypto.randomBytes(12).toString('hex')}`;

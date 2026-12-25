@@ -1,0 +1,104 @@
+   Compiling pilcrow-node v0.1.0 (/workspace/chats/332d482d8e1ca6834c9bd112/node)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.52s
+     Running unittests src/lib.rs (node/target/debug/build/pilcrow-node/b2c8fda3487dcc30/out/pilcrow_node-b2c8fda3487dcc30)
+
+running 84 tests
+test backoff::tests::exponential_sequence_is_capped ... ok
+test backoff::tests::next_delay_applies_jitter_and_bounds ... ok
+test backoff::tests::reset_returns_to_base ... ok
+test browser::tests::address_bar_urls_are_normalised_and_limited_to_web_schemes ... ok
+test browser::tests::cdp_url_must_be_loopback_and_devtools_port_parses ... ok
+test browser::tests::crash_is_reported_and_relaunch_recovers_tabs_and_process ... ok
+test browser::tests::frame_throttle_and_latest_slot_drop_stale_frames_never_buffer ... ok
+test browser::tests::input_encoding_click_type_scroll_touch_and_special_keys ... ok
+test browser::tests::launch_args_use_real_profile_and_loopback_and_display_modes ... ok
+test browser::tests::locked_profile_attaches_or_uses_explicit_labelled_fallback ... ok
+test browser::tests::process_tree_cleanup_kills_children_and_verifies ... ok
+test browser::tests::profile_detection_reads_profiles_names_locks_and_fallback_label ... ok
+test browser::tests::quality_presets_differ_and_auto_adapts_and_recovers ... ok
+test credentials::tests::credentials_roundtrip ... ok
+test credentials::tests::missing_credentials_error_mentions_enroll ... ok
+test enrol::tests::derives_ws_url_from_panel_url ... ok
+test files::tests::atomic_save_and_conflict_detection ... ok
+test files::tests::chunked_upload_resume_restart_and_interrupted_honesty ... ok
+test files::tests::crud_create_list_read_save_rename_move_copy_delete ... ok
+test files::tests::folder_zip_roundtrip_hash_identical_and_cleans_temp_files ... ok
+test files::tests::list_pagination_hidden_sort_and_search ... ok
+test files::tests::path_traversal_guard_rejects_bad_paths ... ok
+test files::tests::permission_denied_names_path ... ok
+test files::tests::range_read_streams_offsets_with_bounded_chunks ... ok
+test files::tests::recursive_delete_returns_count_first_and_requires_confirm ... ok
+test files::tests::symlink_delete_guard_never_deletes_outside_target ... ok
+test keys::tests::arrow_keys ... ok
+test keys::tests::control_and_editing_keys ... ok
+test keys::tests::ctrl_and_alt_combinations ... ok
+test keys::tests::function_keys ... ok
+test keys::tests::page_and_arrow_aliases_match_canonical_sequences ... ok
+test keys::tests::unknown_keys_are_rejected ... ok
+test protocol::tests::binary_frames_roundtrip_and_reject_bad_input ... ok
+test protocol::tests::browser_messages_and_frames_roundtrip ... ok
+test protocol::tests::file_messages_and_frames_roundtrip ... ok
+test protocol::tests::node_messages_serialise_with_type_tag ... ok
+test protocol::tests::panel_messages_deserialise ... ok
+test protocol::tests::system_and_process_messages_roundtrip ... ok
+test protocol::tests::terminal_control_messages_roundtrip ... ok
+test registry::tests::cleanup_kills_tracked_real_process_and_verifies ... ok
+test registry::tests::cleanup_reports_only_verified_kills ... ok
+test registry::tests::cleanup_skips_pid_reuse_for_real_process ... ok
+test registry::tests::cleanup_with_skips_recycled_pid ... ok
+test registry::tests::registry_roundtrip_and_remove ... ok
+test scrollback::tests::default_cap_is_at_least_ten_thousand_lines ... ok
+test scrollback::tests::scrollback_caps_at_ten_thousand_lines_and_keeps_newest ... ok
+test scrollback::tests::scrollback_handles_chunked_partial_lines_and_crlf ... ok
+test scrollback::tests::scrollback_ring_keeps_rolling_after_cap ... ok
+test scrollback::tests::unterminated_line_is_bounded ... ok
+test shell::tests::unix_falls_back_to_sh ... ok
+test shell::tests::unix_falls_back_when_env_shell_missing ... ok
+test shell::tests::unix_rejects_missing_requested_shell ... ok
+test shell::tests::unix_uses_login_shell_from_env ... ok
+test shell::tests::windows_defaults_to_powershell ... ok
+test shell::tests::windows_detects_cmd_and_wsl ... ok
+test shell::tests::windows_missing_shell_is_an_error ... ok
+test shell::tests::windows_powershell_falls_back_to_pwsh ... ok
+test browser::tests::cdp_session_lifecycle_tabs_navigation_input_screencast_and_close ... ok
+test system::tests::interval_is_clamped_around_the_default ... ok
+test system::tests::kill_errno_mapping_is_honest ... ok
+test system::tests::kill_graceful_force_and_self_tree_blocked_with_real_processes ... ok
+test system::tests::kill_rules_require_confirm_block_self_tree_and_report_errors ... ok
+test system::tests::cpu_usage_rises_with_load ... ok
+test system::tests::overhead_idle_5min ... ignored
+test system::tests::linux_metrics_match_os_tools_within_5_percent ... ok
+test system::tests::self_tree_detection_covers_self_ancestors_and_descendants ... ok
+test system::tests::subscription_interval_is_clamped_and_restart_replaces_old_task ... ok
+test system::tests::subscription_samples_only_while_active ... ok
+test system::tests::process_list_sorts_searches_and_caps_results ... ok
+test terminal::tests::close_kills_whole_process_tree_and_removes_session ... ok
+test terminal::tests::live_output_is_forwarded_without_timer_batching ... ok
+test terminal::tests::node_restart_reports_lost_sessions_honestly ... ok
+test terminal::tests::multiple_named_sessions_are_independent ... ok
+test terminal::tests::output_flush_interval_is_at_most_16ms ... ok
+test terminal::tests::pty_lifecycle_spawn_input_output_exit_code_and_scrollback ... ok
+test terminal::tests::orphan_cleanup_on_restart_kills_tracked_terminal_tree ... ok
+test terminal::tests::resize_propagates_to_pty ... ok
+test terminal::tests::rename_session_updates_name_and_manifest ... ok
+test terminal::tests::scrollback_cap_enforced_on_live_pty_output ... ok
+test terminal::tests::scrollback_survives_simulated_panel_disconnect_and_reattach ... ok
+test terminal::tests::shell_exit_cleans_up_background_process_group ... ok
+test terminal::tests::shell_runs_as_same_user_as_node ... ok
+test terminal::tests::session_cap_is_32_and_enforced_with_clear_error ... ok
+test terminal::tests::special_key_messages_write_terminal_sequences ... ok
+
+test result: ok. 83 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 6.46s
+
+     Running unittests src/main.rs (node/target/debug/build/pilcrow-node/a26fcf2bffe3f281/out/pilcrow_node-a26fcf2bffe3f281)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests pilcrow_node
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

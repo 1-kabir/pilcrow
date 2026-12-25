@@ -48,7 +48,7 @@ function main() {
       console.log(`Added user ${username}`);
     } else if (command === 'create-token') {
       const opts = parseOptions(rest);
-      const hours = Math.min(Math.max(Number(opts['ttl-hours']) || 24, 0.01), 720);
+      const hours = Math.min(Math.max(Number(opts['ttl-hours']) || 0.25, 0.01), 720);
       const created = createEnrolmentToken(db, {
         label: typeof opts.label === 'string' ? opts.label.slice(0, 80) : null,
         ttlMs: hours * 60 * 60 * 1000,

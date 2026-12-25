@@ -23,9 +23,23 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::Message;
 
-const DEFAULT_HEARTBEAT_MS: u64 = 10_000;
-const BACKOFF_BASE_MS: u64 = 500;
-const BACKOFF_MAX_MS: u64 = 30_000;
+// Spec pilcrow-01: heartbeat every 15s; reconnect backoff 1s doubling to 60s.
+const DEFAULT_HEARTBEAT_MS: u64 = 15_000;
+const BACKOFF_BASE_MS: u64 = 1_000;
+const BACKOFF_MAX_MS: u64 = 60_000;
+
+/// Fatal auth rejection: the panel revoked or rejected this machine key.
+/// The reconnect loop stops instead of retrying forever.
+#[derive(Debug)]
+struct MachineKeyRevoked;
+
+impl std::fmt::Display for MachineKeyRevoked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "machine key was revoked or rejected by the panel")
+    }
+}
+
+impl std::error::Error for MachineKeyRevoked {}
 
 pub async fn run(creds: &Credentials, state_dir: &Path) -> Result<()> {
     if let Err(err) = registry::cleanup_strays(state_dir) {
@@ -59,6 +73,12 @@ pub async fn run(creds: &Credentials, state_dir: &Path) -> Result<()> {
             res = connect_and_serve(creds, &mut backoff, &terminals, &system, &browser, state_dir) => res,
         };
         if let Err(err) = result {
+            if err.downcast_ref::<MachineKeyRevoked>().is_some() {
+                eprintln!(
+                    "machine key was revoked or rejected by the panel (HTTP 401); stopping reconnect loop"
+                );
+                break;
+            }
             eprintln!("node connection ended: {err:#}");
         }
         let delay = backoff.next_delay();
@@ -103,9 +123,17 @@ async fn connect_and_serve(
             .context("invalid authorization header")?,
     );
 
-    let (ws, _response) = connect_async(request)
-        .await
-        .with_context(|| format!("connecting to {}", creds.ws_url))?;
+    let (ws, _response) = match connect_async(request).await {
+        Ok(v) => v,
+        Err(tokio_tungstenite::tungstenite::Error::Http(resp))
+            if resp.status().as_u16() == 401 =>
+        {
+            return Err(anyhow!(MachineKeyRevoked));
+        }
+        Err(err) => {
+            return Err(err).with_context(|| format!("connecting to {}", creds.ws_url));
+        }
+    };
     backoff.reset();
     eprintln!("node connected to {}", creds.ws_url);
 
@@ -268,7 +296,15 @@ async fn connect_and_serve(
                     Some(Ok(Message::Pong(_))) => {
                         last_rx = Instant::now();
                     }
-                    Some(Ok(Message::Close(_))) | None => {
+                    Some(Ok(Message::Close(frame))) => {
+                        if let Some(cf) = frame {
+                            if u16::from(cf.code) == 4001 {
+                                break Err(anyhow!(MachineKeyRevoked));
+                            }
+                        }
+                        break Err(anyhow!("panel closed connection"));
+                    }
+                    None => {
                         break Err(anyhow!("panel closed connection"));
                     }
                     Some(Ok(_)) => {}

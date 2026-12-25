@@ -113,8 +113,9 @@ export function machinesPage(user, machines) {
       <form class="inline" method="POST" action="/tokens">
         <input name="label" placeholder="Label (e.g. work laptop)" maxlength="80">
         <select name="ttl_hours">
+          <option value="0.25" selected>expires in 15 minutes</option>
           <option value="1">expires in 1 hour</option>
-          <option value="24" selected>expires in 24 hours</option>
+          <option value="24">expires in 24 hours</option>
           <option value="168">expires in 7 days</option>
         </select>
         <button type="submit">Create token</button>

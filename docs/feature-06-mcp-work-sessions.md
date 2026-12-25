@@ -62,7 +62,11 @@ New modules:
     Results are stored as `archive_cleanup`. Resources on offline machines stay
     listed; `cleanupForMachine` retries them when the node reconnects.
   - `sweep()` archives expired sessions and prunes archived session metadata
-    and resources older than 90 days.
+    and resources older than 90 days. The two clocks are different, not a
+    conflict: 14 days is the active session lifetime from spec pilcrow-06;
+    90 days is retention of already-archived metadata (spec open question,
+    defaulted by brief). API exposes both as `active_ttl_days: 14` and
+    `archived_retention_days: 90`.
   - Main-session attach requests: `requestMainAttach`, `approveAttach`,
     `denyAttach`, `detachAttach`, `checkMainAccess`, `mainSessionState`.
     Approval is per attach, only from `pending`, and only by panel API (user

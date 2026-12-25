@@ -9,10 +9,11 @@ Minimal but real foundation for the Pilcrow master spec (`docs/spec.md`).
   `{machine_id, machine_key, ws_url}`, and saves credentials to `~/.pilcrow/node.json` (0600 on Unix).
 - **Dial-out WebSocket client**: connects to `ws_url` with `x-pilcrow-machine-id` and
   `Authorization: Bearer <machine_key>` headers. Sends `hello`, then `heartbeat` every interval
-  (honouring `heartbeat_interval_ms` from the panel's `welcome`). If no panel message arrives for
-  3× the heartbeat interval, the connection is treated as dead.
-- **Reconnect backoff**: exponential base×2^attempt capped at 30s, jittered in `[cap/2, cap]`,
-  reset after a successful connection. Shutdown on Ctrl-C.
+  (default 15s, honouring `heartbeat_interval_ms` from the panel's `welcome`). If no panel message
+  arrives for 3× the heartbeat interval, the connection is treated as dead.
+- **Reconnect backoff**: exponential 1s×2^attempt capped at 60s, jittered in `[cap/2, cap]`,
+  reset after a successful connection. A revoked/rejected machine key (panel close 4001 or HTTP 401)
+  stops the reconnect loop, logs the reason, runs local cleanup and exits 0. Shutdown on Ctrl-C.
 - **Stray-process registry**: `~/.pilcrow/stray-processes.json` stores `{pid, start_time, command,
   registered_at_ms}`. On start and shutdown the node kills still-live tracked processes that match
   the recorded start time (Linux `/proc/<pid>/stat` field 22) so recycled PIDs are never killed.
@@ -24,7 +25,8 @@ One deployable unit: `npm start` serves the login page, the machine list, the JS
 node WebSocket endpoint on a single port. SQLite schema (`panel/data/pilcrow.sqlite`):
 
 - `users` — scrypt password hashes; `sessions` — hashed session tokens with expiry.
-- `enrol_tokens` — only SHA-256 hashes stored; one-time use, expiry enforced.
+- `enrol_tokens` — only SHA-256 hashes stored; one-time use, expiry enforced (default TTL 15 min
+  per spec pilcrow-01; `ttl_hours` may request longer).
 - `machines` — machine id, name, SHA-256 key hash, node info, `last_seen_at`, `online`.
 
 Endpoints:
@@ -40,7 +42,7 @@ Endpoints:
 
 Presence logic: connect/heartbeat marks online and updates `last_seen_at`; disconnect marks offline
 immediately; a periodic sweep marks machines offline if no heartbeat arrived within
-`PILCROW_OFFLINE_AFTER_MS` (default 30s) and closes their sockets. Offline machines keep last-known
+`PILCROW_OFFLINE_AFTER_MS` (default 45s; heartbeat interval default 15s) and closes their sockets. Offline machines keep last-known
 state and last-seen timestamp.
 
 ## Tests
