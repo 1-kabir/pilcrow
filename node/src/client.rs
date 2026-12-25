@@ -1,5 +1,6 @@
 use crate::backoff::Backoff;
 use crate::credentials::Credentials;
+use crate::files::{self, FileConnection, FileOut};
 use crate::protocol::{
     decode_binary_frame, encode_binary_frame, NodeMessage, PanelMessage, FRAME_INPUT,
     FRAME_OUTPUT, FRAME_SCROLLBACK,
@@ -27,6 +28,9 @@ pub async fn run(creds: &Credentials, state_dir: &Path) -> Result<()> {
     if let Err(err) = registry::cleanup_strays(state_dir) {
         eprintln!("warning: stray process cleanup failed: {err:#}");
     }
+    if let Err(err) = files::cleanup_zip_tmp(state_dir) {
+        eprintln!("warning: zip temp cleanup failed: {err:#}");
+    }
     // Terminal sessions live here, outside any panel connection, so they survive
     // panel disconnects and reconnects.
     let terminals = TerminalManager::with_state_dir(
@@ -43,7 +47,7 @@ pub async fn run(creds: &Credentials, state_dir: &Path) -> Result<()> {
                 eprintln!("node shutting down");
                 break;
             }
-            res = connect_and_serve(creds, &mut backoff, &terminals) => res,
+            res = connect_and_serve(creds, &mut backoff, &terminals, state_dir) => res,
         };
         if let Err(err) = result {
             eprintln!("node connection ended: {err:#}");
@@ -70,6 +74,7 @@ async fn connect_and_serve(
     creds: &Credentials,
     backoff: &mut Backoff,
     terminals: &TerminalManager,
+    state_dir: &Path,
 ) -> Result<()> {
     let mut request = creds
         .ws_url
@@ -93,6 +98,9 @@ async fn connect_and_serve(
     eprintln!("node connected to {}", creds.ws_url);
 
     let (mut write, mut read) = ws.split();
+    // File transfers (range reads, folder zips) live for this connection only.
+    // Temp zip files are removed when the connection ends.
+    let mut file_conn = FileConnection::new(state_dir.to_path_buf());
     // Bounded queue: a slow panel must never grow node memory without limit.
     let (ws_tx, mut ws_rx) = mpsc::channel::<Message>(1024);
     let writer_task = tokio::spawn(async move {
@@ -210,6 +218,7 @@ async fn connect_and_serve(
                                 handle_panel_message(
                                     msg,
                                     terminals,
+                                    &mut file_conn,
                                     &ws_tx,
                                     &mut attach_tasks,
                                 );
@@ -243,6 +252,7 @@ async fn connect_and_serve(
     for (_, task) in attach_tasks {
         task.abort();
     }
+    file_conn.cleanup();
     drop(ws_tx);
     writer_task.abort();
     result
@@ -294,9 +304,23 @@ fn handle_binary_from_panel(
 fn handle_panel_message(
     msg: PanelMessage,
     terminals: &TerminalManager,
+    file_conn: &mut FileConnection,
     ws_tx: &mpsc::Sender<Message>,
     attach_tasks: &mut HashMap<u32, JoinHandle<()>>,
 ) {
+    if files::is_file_message(&msg) {
+        for out in files::handle_file_message(msg, file_conn) {
+            match out {
+                FileOut::Text(node_msg) => {
+                    let _ = send_node_message(ws_tx, &node_msg);
+                }
+                FileOut::Binary(bytes) => {
+                    let _ = ws_tx.try_send(Message::Binary(bytes.into()));
+                }
+            }
+        }
+        return;
+    }
     match msg {
         PanelMessage::Welcome { machine_id, .. } => {
             eprintln!("panel welcomed machine {machine_id}");
@@ -417,5 +441,7 @@ fn handle_panel_message(
                 Err(error) => send_terminal_error(ws_tx, None, None, Some(session_id), error),
             }
         }
+        // File messages are handled before this match.
+        _ => {}
     }
 }

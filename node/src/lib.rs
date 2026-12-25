@@ -2,6 +2,7 @@ pub mod backoff;
 pub mod client;
 pub mod credentials;
 pub mod enrol;
+pub mod files;
 pub mod keys;
 pub mod protocol;
 pub mod registry;

@@ -5,6 +5,50 @@ pub const FRAME_OUTPUT: u8 = 0x01;
 pub const FRAME_INPUT: u8 = 0x02;
 pub const FRAME_SCROLLBACK: u8 = 0x03;
 pub const FRAME_HEADER_LEN: usize = 5;
+/// File range chunk data frame: `[kind u8][transfer_id u32 BE][seq u32 BE]` + payload.
+pub const FRAME_FILE_DATA: u8 = 0x10;
+pub const FILE_FRAME_HEADER_LEN: usize = 9;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileFrame {
+    pub transfer_id: u32,
+    pub seq: u32,
+    pub payload: Vec<u8>,
+}
+
+pub fn encode_file_frame(transfer_id: u32, seq: u32, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(FILE_FRAME_HEADER_LEN + payload.len());
+    out.push(FRAME_FILE_DATA);
+    out.extend_from_slice(&transfer_id.to_be_bytes());
+    out.extend_from_slice(&seq.to_be_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+pub fn decode_file_frame(data: &[u8]) -> Option<FileFrame> {
+    if data.len() < FILE_FRAME_HEADER_LEN || data[0] != FRAME_FILE_DATA {
+        return None;
+    }
+    let transfer_id = u32::from_be_bytes([data[1], data[2], data[3], data[4]]);
+    let seq = u32::from_be_bytes([data[5], data[6], data[7], data[8]]);
+    Some(FileFrame {
+        transfer_id,
+        seq,
+        payload: data[FILE_FRAME_HEADER_LEN..].to_vec(),
+    })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FileEntry {
+    pub name: String,
+    pub path: String,
+    pub size: u64,
+    pub mtime_ms: u64,
+    /// "file", "dir", "symlink" or "other".
+    pub kind: String,
+    pub hidden: bool,
+    pub is_symlink: bool,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BinaryFrame {
@@ -107,6 +151,153 @@ pub enum NodeMessage {
         session_id: Option<u32>,
         error: String,
     },
+    FileListResult {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        path: String,
+        entries: Vec<FileEntry>,
+        offset: u32,
+        limit: u32,
+        total: u64,
+        has_more: bool,
+        truncated: bool,
+    },
+    FileStatResult {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        path: String,
+        size: u64,
+        mtime_ms: u64,
+        kind: String,
+        hidden: bool,
+        is_symlink: bool,
+    },
+    FileReadResult {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        path: String,
+        content: String,
+        mtime_ms: u64,
+        hash: String,
+        size: u64,
+    },
+    FileSaveResult {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        path: String,
+        mtime_ms: u64,
+        hash: String,
+        size: u64,
+    },
+    FileCreateResult {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        path: String,
+        kind: String,
+    },
+    FileRenameResult {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        path: String,
+        new_path: String,
+    },
+    FileMoveResult {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        src: String,
+        dest: String,
+    },
+    FileCopyResult {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        src: String,
+        dest: String,
+        copied_files: u64,
+        copied_dirs: u64,
+    },
+    FileDeletePreview {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        path: String,
+        item_count: u64,
+        symlink_count: u64,
+        requires_confirm: bool,
+    },
+    FileDeleteResult {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        path: String,
+        deleted_count: u64,
+        symlinks_not_followed: u64,
+    },
+    FileRangeData {
+        transfer_id: u32,
+        offset: u64,
+        bytes: u32,
+        eof: bool,
+    },
+    FileZipReady {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        transfer_id: u32,
+        path: String,
+        size: u64,
+        entry_count: u64,
+    },
+    FileUploadStarted {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        upload_id: String,
+        path: String,
+        total_size: u64,
+        received_bytes: u64,
+        resumed: bool,
+        restarted: bool,
+    },
+    FileUploadProgress {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        upload_id: String,
+        received_bytes: u64,
+        total_size: u64,
+        complete: bool,
+    },
+    FileUploadDone {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        upload_id: String,
+        path: String,
+        size: u64,
+    },
+    FileUploadAborted {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        upload_id: String,
+        aborted: bool,
+        existed: bool,
+    },
+    FileUploadStatusResult {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        upload_id: String,
+        path: String,
+        /// "incomplete", "complete" or "not_found".
+        state: String,
+        received_bytes: u64,
+        total_size: u64,
+    },
+    FileError {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transfer_id: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+        code: String,
+        message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_offset: Option<u64>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -160,6 +351,135 @@ pub enum PanelMessage {
     },
     TerminalScrollback {
         session_id: u32,
+    },
+    FileList {
+        #[serde(default)]
+        request_id: Option<String>,
+        path: String,
+        #[serde(default)]
+        offset: u32,
+        #[serde(default)]
+        limit: u32,
+        #[serde(default)]
+        sort: String,
+        #[serde(default)]
+        order: String,
+        #[serde(default)]
+        hidden: bool,
+        #[serde(default)]
+        search: Option<String>,
+    },
+    FileStat {
+        #[serde(default)]
+        request_id: Option<String>,
+        path: String,
+    },
+    FileRead {
+        #[serde(default)]
+        request_id: Option<String>,
+        path: String,
+    },
+    FileSave {
+        #[serde(default)]
+        request_id: Option<String>,
+        path: String,
+        content: String,
+        #[serde(default)]
+        expected_mtime_ms: Option<u64>,
+        #[serde(default)]
+        expected_hash: Option<String>,
+        #[serde(default)]
+        force: bool,
+    },
+    FileCreate {
+        #[serde(default)]
+        request_id: Option<String>,
+        path: String,
+        kind: String,
+    },
+    FileRename {
+        #[serde(default)]
+        request_id: Option<String>,
+        path: String,
+        new_name: String,
+    },
+    FileMove {
+        #[serde(default)]
+        request_id: Option<String>,
+        src: String,
+        dest: String,
+    },
+    FileCopy {
+        #[serde(default)]
+        request_id: Option<String>,
+        src: String,
+        dest: String,
+        #[serde(default)]
+        recursive: bool,
+    },
+    FileDelete {
+        #[serde(default)]
+        request_id: Option<String>,
+        path: String,
+        #[serde(default)]
+        recursive: bool,
+        #[serde(default)]
+        confirm: bool,
+        #[serde(default)]
+        follow_symlinks: bool,
+    },
+    FileReadRange {
+        transfer_id: u32,
+        path: String,
+        offset: u64,
+        length: u64,
+    },
+    FileZipStart {
+        #[serde(default)]
+        request_id: Option<String>,
+        transfer_id: u32,
+        path: String,
+    },
+    FileZipRange {
+        transfer_id: u32,
+        offset: u64,
+        length: u64,
+    },
+    FileZipClose {
+        transfer_id: u32,
+    },
+    FileUploadStart {
+        #[serde(default)]
+        request_id: Option<String>,
+        upload_id: String,
+        path: String,
+        total_size: u64,
+        #[serde(default)]
+        overwrite: bool,
+    },
+    FileUploadChunk {
+        #[serde(default)]
+        request_id: Option<String>,
+        upload_id: String,
+        path: String,
+        offset: u64,
+        total_size: u64,
+        data_b64: String,
+        #[serde(default)]
+        last: bool,
+    },
+    FileUploadAbort {
+        #[serde(default)]
+        request_id: Option<String>,
+        upload_id: String,
+        path: String,
+    },
+    FileUploadStatus {
+        #[serde(default)]
+        request_id: Option<String>,
+        upload_id: String,
+        path: String,
+        total_size: u64,
     },
 }
 
