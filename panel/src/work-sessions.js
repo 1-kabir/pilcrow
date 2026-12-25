@@ -33,6 +33,10 @@ export class WorkSessionHub {
     this.terminals = terminals;
     this.browser = browser;
     this.now = now;
+    /** session_id -> in-flight archive promise (stops double cleanup). */
+    this.archiving = new Map();
+    /** shared in-flight sweep promise (stops overlapping sweeps). */
+    this.sweepInFlight = null;
   }
 
   // ---- sessions ----------------------------------------------------------
@@ -116,6 +120,8 @@ export class WorkSessionHub {
       resources,
       terminals_open: resources.filter((r) => r.kind === 'terminal').length,
       browsers_open: resources.filter((r) => r.kind === 'browser').length,
+      active_ttl_days: WORK_SESSION_TTL_DAYS,
+      archived_retention_days: ARCHIVED_RETENTION_DAYS,
     };
   }
 
@@ -206,6 +212,16 @@ export class WorkSessionHub {
    * cleanup is retried when the node reconnects.
    */
   async archiveSession(sessionId, reason = 'manual') {
+    const existing = this.archiving.get(sessionId);
+    if (existing) return existing;
+    const promise = this.archiveSessionInner(sessionId, reason).finally(() => {
+      if (this.archiving.get(sessionId) === promise) this.archiving.delete(sessionId);
+    });
+    this.archiving.set(sessionId, promise);
+    return promise;
+  }
+
+  async archiveSessionInner(sessionId, reason) {
     const row = this.getRow(sessionId);
     if (!row) return null;
     const at = this.now();
@@ -217,12 +233,42 @@ export class WorkSessionHub {
         .run(at, reason, sessionId);
     }
     // Main-session attaches end with the work session.
-    this.detachSessionAttaches(sessionId, reason === 'expired' ? 'session_expired' : 'session_archived');
+    const detachReason =
+      reason === 'expired'
+        ? 'session_expired'
+        : reason === 'token_revoked'
+          ? 'token_revoked'
+          : 'session_archived';
+    this.detachSessionAttaches(sessionId, detachReason);
     const cleanup = await this.cleanupResourcesForSession(sessionId);
     this.db
       .prepare('UPDATE work_sessions SET archive_cleanup = ? WHERE id = ?')
       .run(JSON.stringify(cleanup), sessionId);
     return { session: this.getView(sessionId), cleanup };
+  }
+
+  /** Archive every active work session owned by a revoked agent token. */
+  async archiveSessionsForToken(tokenId, reason = 'token_revoked') {
+    const rows = this.db
+      .prepare(
+        `SELECT id FROM work_sessions
+         WHERE agent_token_id = ? AND archived_at IS NULL
+         ORDER BY created_at ASC, id ASC`
+      )
+      .all(tokenId);
+    const archived = [];
+    for (const row of rows) {
+      const result = await this.archiveSession(row.id, reason);
+      if (result) archived.push(result);
+    }
+    return archived;
+  }
+
+  /** Drop browser ownership for a machine (e.g. the user closed it in the panel). */
+  removeBrowserResource(machineId) {
+    this.db
+      .prepare(`DELETE FROM work_session_resources WHERE kind = 'browser' AND machine_id = ?`)
+      .run(machineId);
   }
 
   async cleanupResourcesForSession(sessionId) {
@@ -317,6 +363,14 @@ export class WorkSessionHub {
   }
 
   async sweep() {
+    if (this.sweepInFlight) return this.sweepInFlight;
+    this.sweepInFlight = this.sweepOnce().finally(() => {
+      this.sweepInFlight = null;
+    });
+    return this.sweepInFlight;
+  }
+
+  async sweepOnce() {
     const at = this.now();
     const expired = this.db
       .prepare(

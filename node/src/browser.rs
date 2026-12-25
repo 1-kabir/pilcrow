@@ -2604,6 +2604,12 @@ impl BrowserService {
             user_data_dir: user_data_dir.clone(),
             browser_id: browser.id.clone(),
         };
+        // A previous run can leave a stale DevToolsActivePort behind. Remove it
+        // before spawning so a new launch never reads an old, dead CDP port.
+        let port_file = user_data_dir.join("DevToolsActivePort");
+        if port_file.exists() {
+            let _ = std::fs::remove_file(&port_file);
+        }
         let mut child = match &self.shared.launcher {
             Some(launcher) => launcher(&spec)?,
             None => spawn_browser(&spec)?,
@@ -2619,7 +2625,6 @@ impl BrowserService {
                 "browser",
             );
         }
-        let port_file = user_data_dir.join("DevToolsActivePort");
         let (port, ws_path) = match wait_for_cdp_endpoint(&port_file, &mut child).await {
             Ok(v) => v,
             Err(err) => {

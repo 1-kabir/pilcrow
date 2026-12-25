@@ -67,6 +67,8 @@ export class TerminalHub {
     this.scrollbackWaiters = new Map();
     this.closeWaiters = new Map();
     this.requestCounter = 0;
+    // Optional hook fired when a node confirms a terminal closed.
+    this.onTerminalClosed = null;
   }
 
   // ---- panel-initiated requests (MCP work sessions) ----------------------
@@ -443,6 +445,13 @@ export class TerminalHub {
       }
       case 'terminal_closed':
         this.deleteCached(machineId, msg.session_id);
+        if (this.onTerminalClosed) {
+          try {
+            this.onTerminalClosed(machineId, msg.session_id);
+          } catch {
+            // never break relay on a hook error
+          }
+        }
         this.resolveWaiters(this.closeWaiters, msg.session_id, {
           session_id: msg.session_id,
           machine_id: machineId,

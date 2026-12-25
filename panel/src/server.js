@@ -35,6 +35,7 @@ import {
   WorkSessionError,
   AUDIT_MAX_ROWS,
   ARCHIVED_RETENTION_DAYS,
+  WORK_SESSION_TTL_DAYS,
 } from './work-sessions.js';
 import { createMcpServer, MCP_TOOL_SCHEMA_VERSION } from './mcp.js';
 import {
@@ -372,6 +373,9 @@ export function createPanel({
 } = {}) {
   if (!db) throw new Error('createPanel requires a db');
   const presence = new Presence(db, { offlineAfterMs, now });
+  // No node socket is connected in a fresh panel process. Clear any online
+  // flag left in the database by a previous process so labels stay honest.
+  presence.markAllOffline();
   const terminals = new TerminalHub(db, { now });
   const files = new FileHub({ now });
   const system = new SystemHub({
@@ -385,6 +389,12 @@ export function createPanel({
       : {}),
   });
   const workSessions = new WorkSessionHub({ db, terminals, browser, now });
+  terminals.onTerminalClosed = (machineId, sessionId) => {
+    db.prepare(
+      `DELETE FROM work_session_resources
+       WHERE kind = 'terminal' AND machine_id = ? AND resource_id = ?`
+    ).run(machineId, String(sessionId));
+  };
   const mcp = createMcpServer({ db, workSessions, terminals, browser, files, presence, now });
   const wss = new WebSocketServer({ noServer: true });
   const browserWss = new WebSocketServer({ noServer: true });
@@ -1005,7 +1015,17 @@ export function createPanel({
     if (pathname === '/api/browser/close' && method === 'POST') {
       const body = await readJsonBody(req);
       const machineId = requireMachineId(body.machine_id);
-      return relay(machineId, { type: 'browser_close' });
+      try {
+        const result = await browser.request(machineId, { type: 'browser_close' });
+        // The user closed the browser: no work session owns it any more.
+        workSessions.removeBrowserResource(machineId);
+        return sendJson(res, 200, { ...result, machine_id: machineId });
+      } catch (err) {
+        if (err instanceof BrowserError && err.code === 'not_running') {
+          workSessions.removeBrowserResource(machineId);
+        }
+        throw err;
+      }
     }
 
     if (pathname === '/api/browser/tabs' && method === 'POST') {
@@ -1186,13 +1206,23 @@ export function createPanel({
       const id = decodeURIComponent(p.slice('/api/agent-tokens/'.length));
       const revoked = revokeAgentToken(db, id, { now: now() });
       if (!revoked) return sendJson(res, 404, { error: 'not_found' });
+      // End every active work session of this token and clean up its
+      // terminals/browsers; a revoked agent must not leave live processes.
+      const archived = await workSessions.archiveSessionsForToken(id, 'token_revoked');
       workSessions.detachTokenAttaches(id, 'token_revoked');
-      return sendJson(res, 200, { ok: true, id, revoked: true });
+      return sendJson(res, 200, {
+        ok: true,
+        id,
+        revoked: true,
+        archived_session_ids: archived.map((a) => a.session.session_id),
+        cleanup_verified: archived.every((a) => a.cleanup.every((c) => c.closed && c.verified)),
+      });
     }
     if (p === '/api/work-sessions' && method === 'GET') {
       const status = url.searchParams.get('status') || 'all';
       return sendJson(res, 200, {
         work_sessions: workSessions.listSessions({ status }),
+        active_ttl_days: WORK_SESSION_TTL_DAYS,
         archived_retention_days: ARCHIVED_RETENTION_DAYS,
         ui_built: false,
       });
@@ -1539,6 +1569,14 @@ export function createPanel({
 
   wss.on('connection', (ws, _req, machine) => {
     const machineId = machine.id;
+    // Welcome must be the first frame on the wire: the node reads it during
+    // handshake and ignores any other first text frame. Hub-initiated messages
+    // (browser_status, system_subscribe) and archived-session cleanup go after.
+    wsSend(ws, {
+      type: 'welcome',
+      machine_id: machineId,
+      heartbeat_interval_ms: heartbeatIntervalMs,
+    });
     presence.attach(machineId, ws);
     terminals.attachNode(machineId, ws);
     files.attachNode(machineId, ws);
@@ -1548,11 +1586,6 @@ export function createPanel({
     // machine while it was offline.
     workSessions.cleanupForMachine(machineId).catch((err) => {
       console.error('work session cleanup on reconnect failed:', err);
-    });
-    wsSend(ws, {
-      type: 'welcome',
-      machine_id: machineId,
-      heartbeat_interval_ms: heartbeatIntervalMs,
     });
 
     ws.on('message', (data, isBinary) => {

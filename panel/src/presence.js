@@ -76,6 +76,11 @@ export class Presence {
     this.db.prepare('UPDATE machines SET online = 0 WHERE id = ?').run(machineId);
   }
 
+  /** On panel start no node socket is connected yet: never show stale online=1. */
+  markAllOffline() {
+    this.db.prepare('UPDATE machines SET online = 0').run();
+  }
+
   listMachines() {
     return this.db
       .prepare(

@@ -583,6 +583,22 @@ export function createMcpServer({
 }) {
   const tools = buildMcpTools();
   const toolByName = new Map(tools.map((t) => [t.name, t]));
+  /** machine_id -> in-flight browser launch (serialises launch/ownership). */
+  const browserLaunchLocks = new Map();
+
+  function withBrowserLaunchLock(machineId, fn) {
+    const prev = browserLaunchLocks.get(machineId) || Promise.resolve();
+    const run = prev.catch(() => {}).then(fn);
+    const done = run.then(
+      () => {},
+      () => {}
+    );
+    const tracked = done.then(() => {
+      if (browserLaunchLocks.get(machineId) === tracked) browserLaunchLocks.delete(machineId);
+    });
+    browserLaunchLocks.set(machineId, tracked);
+    return run;
+  }
 
   function requireString(args, key, { allowEmpty = false } = {}) {
     const v = args[key];
@@ -661,7 +677,7 @@ export function createMcpServer({
     return rest;
   }
 
-  function assertTerminalAccess(ctx, machineId, terminalId) {
+  function assertTerminalAccess(ctx, machineId, terminalId, { requireLive = true } = {}) {
     const owner = workSessions.terminalOwner(machineId, terminalId);
     if (ctx.target === 'main') {
       if (owner) {
@@ -670,15 +686,24 @@ export function createMcpServer({
           `terminal ${terminalId} on machine ${machineId} belongs to a work session, not the main session`
         );
       }
-      return;
-    }
-    if (owner !== ctx.session.session_id) {
+    } else if (owner !== ctx.session.session_id) {
       throw new ToolError(
         'terminal_not_in_session',
         owner
           ? `terminal ${terminalId} on machine ${machineId} belongs to another work session`
           : `terminal ${terminalId} on machine ${machineId} is not part of this work session`
       );
+    }
+    if (requireLive) {
+      const exists = terminals
+        .listCached(machineId)
+        .some((t) => t.session_id === terminalId);
+      if (!exists) {
+        throw new ToolError(
+          'terminal_not_found',
+          `terminal ${terminalId} on machine ${machineId} is not running (it may have exited, been closed, or been lost when the node restarted); check terminal_list`
+        );
+      }
     }
   }
 
@@ -930,7 +955,9 @@ export function createMcpServer({
             session_id: r.terminal_id,
             name: '',
             shell: '',
-            state: 'unknown',
+            // Online + missing from the node's terminal_sync means the node
+            // restarted and lost it; offline means we simply cannot tell.
+            state: terminals.isOnline(r.machine_id) ? 'lost' : 'unknown',
             exit_code: null,
             cols: 0,
             rows: 0,
@@ -1019,7 +1046,20 @@ export function createMcpServer({
         const machineId = requireString(args, 'machine_id');
         requireMachineOnline(machineId, ctx.audit);
         const terminalId = requireInt(args, 'terminal_id');
-        assertTerminalAccess(ctx, machineId, terminalId);
+        assertTerminalAccess(ctx, machineId, terminalId, { requireLive: false });
+        const live = terminals
+          .listCached(machineId)
+          .some((t) => t.session_id === terminalId);
+        if (!live) {
+          workSessions.removeResource(session.session_id, 'terminal', machineId, String(terminalId));
+          return {
+            closed: true,
+            verified: true,
+            already_gone: true,
+            machine_id: machineId,
+            terminal_id: terminalId,
+          };
+        }
         try {
           await terminals.closeTerminal(machineId, terminalId);
         } catch (err) {
@@ -1051,50 +1091,65 @@ export function createMcpServer({
           throw new ToolError('invalid_request', 'browser_launch is only for work sessions');
         }
         const machineId = requireString(args, 'machine_id');
-        requireMachineOnline(machineId, ctx.audit);
-        const browserId = requireString(args, 'browser_id');
-        const profileId = optionalString(args, 'profile_id');
-        const allowFallback = optionalBool(args, 'allow_fallback') === true;
-        const headless = optionalBool(args, 'headless');
-        const windowWidth =
-          args.window_width === undefined || args.window_width === null
-            ? null
-            : requireInt(args, 'window_width', { min: 1, max: 16_384 });
-        const windowHeight =
-          args.window_height === undefined || args.window_height === null
-            ? null
-            : requireInt(args, 'window_height', { min: 1, max: 16_384 });
-        const owner = workSessions.browserOwner(machineId);
-        if (owner && owner !== session.session_id) {
-          throw new ToolError(
-            'browser_not_in_session',
-            `the browser on machine ${machineId} belongs to another work session`
-          );
-        }
-        if (owner === session.session_id) {
-          throw new ToolError(
-            'already_running',
-            `this work session already has a browser on machine ${machineId}`
-          );
-        }
-        const msg = {
-          type: 'browser_launch',
-          browser_id: browserId,
-          allow_fallback: allowFallback,
-        };
-        if (profileId) msg.profile_id = profileId;
-        if (headless !== null) msg.headless = headless;
-        if (windowWidth !== null) msg.window_width = windowWidth;
-        if (windowHeight !== null) msg.window_height = windowHeight;
-        const reply = await browser.request(machineId, msg);
-        workSessions.addResource(session.session_id, 'browser', machineId, 'browser');
-        workSessions.touchMachine(session.session_id, machineId);
-        return {
-          machine_id: machineId,
-          owned_by_session: session.session_id,
-          session: reply.session,
-          audio: false,
-        };
+        // Serialise launch per machine so two sessions cannot both claim the
+        // single browser instance.
+        return await withBrowserLaunchLock(machineId, async () => {
+          requireMachineOnline(machineId, ctx.audit);
+          const browserId = requireString(args, 'browser_id');
+          const profileId = optionalString(args, 'profile_id');
+          const allowFallback = optionalBool(args, 'allow_fallback') === true;
+          const headless = optionalBool(args, 'headless');
+          const windowWidth =
+            args.window_width === undefined || args.window_width === null
+              ? null
+              : requireInt(args, 'window_width', { min: 1, max: 16_384 });
+          const windowHeight =
+            args.window_height === undefined || args.window_height === null
+              ? null
+              : requireInt(args, 'window_height', { min: 1, max: 16_384 });
+          const owner = workSessions.browserOwner(machineId);
+          if (owner && owner !== session.session_id) {
+            throw new ToolError(
+              'browser_not_in_session',
+              `the browser on machine ${machineId} belongs to another work session`
+            );
+          }
+          if (owner === session.session_id) {
+            throw new ToolError(
+              'already_running',
+              `this work session already has a browser on machine ${machineId}`
+            );
+          }
+          // A browser already running with no work-session owner belongs to the
+          // main session. Launching would be idempotent and hand it to the
+          // agent, so refuse: sharing it needs an approved main-session attach.
+          const statusMsg = await browser.request(machineId, { type: 'browser_status' });
+          const state = statusMsg?.session?.state;
+          if (state && state !== 'idle') {
+            throw new ToolError(
+              'browser_not_in_session',
+              `a browser is already running on machine ${machineId} outside this work session (main session); request a main-session attach to share it, or close it first`
+            );
+          }
+          const msg = {
+            type: 'browser_launch',
+            browser_id: browserId,
+            allow_fallback: allowFallback,
+          };
+          if (profileId) msg.profile_id = profileId;
+          if (headless !== null) msg.headless = headless;
+          if (windowWidth !== null) msg.window_width = windowWidth;
+          if (windowHeight !== null) msg.window_height = windowHeight;
+          const reply = await browser.request(machineId, msg);
+          workSessions.addResource(session.session_id, 'browser', machineId, 'browser');
+          workSessions.touchMachine(session.session_id, machineId);
+          return {
+            machine_id: machineId,
+            owned_by_session: session.session_id,
+            session: reply.session,
+            audio: false,
+          };
+        });
       }
       case 'browser_status': {
         const machineId = requireString(args, 'machine_id');
@@ -1236,7 +1291,24 @@ export function createMcpServer({
         const machineId = requireString(args, 'machine_id');
         requireMachineOnline(machineId, ctx.audit);
         assertBrowserAccess(ctx, machineId);
-        const reply = await browser.request(machineId, { type: 'browser_close' });
+        let reply;
+        try {
+          reply = await browser.request(machineId, { type: 'browser_close' });
+        } catch (err) {
+          if (err?.code === 'not_running') {
+            workSessions.removeResource(session.session_id, 'browser', machineId, 'browser');
+            return {
+              machine_id: machineId,
+              closed: true,
+              verified: true,
+              already_gone: true,
+              mode: null,
+              pid: null,
+              message: 'no browser was running',
+            };
+          }
+          throw err;
+        }
         workSessions.removeResource(session.session_id, 'browser', machineId, 'browser');
         return {
           machine_id: machineId,
@@ -1332,6 +1404,14 @@ export function createMcpServer({
       if (row.archived_at === null && row.expires_at <= at) {
         // Expired sessions can never act: archive and clean up before rejecting.
         await workSessions.archiveSession(row.id, 'expired');
+        const after = workSessions.getRow(row.id);
+        if (after && after.archive_reason && after.archive_reason !== 'expired') {
+          throw new ToolError(
+            'session_archived',
+            `work session ${row.id} was archived and is read-only history`,
+            { session_id: row.id, archived_at: after.archived_at }
+          );
+        }
         throw new ToolError(
           'session_expired',
           `work session ${row.id} expired at ${new Date(row.expires_at).toISOString()} (14 days after creation); it was archived and its terminals and browsers were ended`,
