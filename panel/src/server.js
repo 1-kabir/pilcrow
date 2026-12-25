@@ -17,8 +17,10 @@ import {
   validateMachineKey,
   updateMachineInfo,
   revokeMachine,
+  getMachine,
 } from './tokens.js';
 import { Presence } from './presence.js';
+import { TerminalHub } from './terminals.js';
 import { loginPage, machinesPage, tokenPage } from './pages.js';
 import { defaultDbPath, defaultPort, defaultHost } from './config.js';
 
@@ -103,7 +105,9 @@ export function createPanel({
 } = {}) {
   if (!db) throw new Error('createPanel requires a db');
   const presence = new Presence(db, { offlineAfterMs, now });
+  const terminals = new TerminalHub(db, { now });
   const wss = new WebSocketServer({ noServer: true });
+  const browserWss = new WebSocketServer({ noServer: true });
 
   function sessionFromReq(req) {
     const cookies = parseCookies(req.headers.cookie);
@@ -196,6 +200,7 @@ export function createPanel({
       const id = decodeURIComponent(pathname.slice('/api/machines/'.length));
       const revoked = revokeMachine(db, id);
       if (!revoked) return sendJson(res, 404, { error: 'not_found' });
+      terminals.revokeMachine(id);
       presence.closeAll(id);
       return sendJson(res, 200, { ok: true });
     }
@@ -278,6 +283,24 @@ export function createPanel({
 
   server.on('upgrade', (req, socket, head) => {
     const url = new URL(req.url, 'http://localhost');
+    if (url.pathname === '/terminal/ws') {
+      const { user } = sessionFromReq(req);
+      if (!user) {
+        socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+      const machine = getMachine(db, url.searchParams.get('machine_id'));
+      if (!machine) {
+        socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+      browserWss.handleUpgrade(req, socket, head, (ws) => {
+        browserWss.emit('connection', ws, machine.id);
+      });
+      return;
+    }
     if (url.pathname !== '/node/ws') {
       socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
       socket.destroy();
@@ -300,13 +323,18 @@ export function createPanel({
   wss.on('connection', (ws, _req, machine) => {
     const machineId = machine.id;
     presence.attach(machineId, ws);
+    terminals.attachNode(machineId, ws);
     wsSend(ws, {
       type: 'welcome',
       machine_id: machineId,
       heartbeat_interval_ms: heartbeatIntervalMs,
     });
 
-    ws.on('message', (data) => {
+    ws.on('message', (data, isBinary) => {
+      if (isBinary) {
+        terminals.handleNodeBinary(machineId, data);
+        return;
+      }
       let msg;
       try {
         msg = JSON.parse(data.toString('utf8'));
@@ -315,6 +343,10 @@ export function createPanel({
         return;
       }
       if (!msg || typeof msg !== 'object') return;
+      if (typeof msg.type === 'string' && msg.type.startsWith('terminal_')) {
+        terminals.handleNodeMessage(machineId, ws, msg);
+        return;
+      }
       if (msg.type === 'heartbeat') {
         presence.heartbeat(machineId);
         wsSend(ws, { type: 'heartbeat_ack', ts: msg.ts ?? now() });
@@ -331,7 +363,30 @@ export function createPanel({
       }
     });
 
-    ws.on('close', () => presence.detach(machineId, ws));
+    ws.on('close', () => {
+      terminals.detachNode(machineId, ws);
+      presence.detach(machineId, ws);
+    });
+    ws.on('error', () => {});
+  });
+
+  browserWss.on('connection', (ws, machineId) => {
+    terminals.attachBrowser(machineId, ws);
+    ws.on('message', (data, isBinary) => {
+      if (isBinary) {
+        terminals.handleBrowserBinary(ws, data);
+        return;
+      }
+      let msg;
+      try {
+        msg = JSON.parse(data.toString('utf8'));
+      } catch {
+        terminals.sendJson(ws, { type: 'terminal_error', error: 'invalid_json' });
+        return;
+      }
+      terminals.handleBrowserMessage(ws, msg);
+    });
+    ws.on('close', () => terminals.detachBrowser(ws));
     ws.on('error', () => {});
   });
 
@@ -357,7 +412,7 @@ export function createPanel({
 
   function close() {
     clearInterval(sweepTimer);
-    for (const ws of wss.clients) {
+    for (const ws of [...wss.clients, ...browserWss.clients]) {
       try {
         ws.terminate();
       } catch {
@@ -371,7 +426,7 @@ export function createPanel({
     });
   }
 
-  return { server, wss, presence, db, listen, close, heartbeatIntervalMs };
+  return { server, wss, browserWss, presence, terminals, db, listen, close, heartbeatIntervalMs };
 }
 
 async function main() {

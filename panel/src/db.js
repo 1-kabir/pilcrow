@@ -33,6 +33,20 @@ export function openDb(file) {
       machine_id TEXT
     );
 
+    CREATE TABLE IF NOT EXISTS terminals (
+      machine_id TEXT NOT NULL,
+      session_id INTEGER NOT NULL,
+      name TEXT NOT NULL,
+      shell TEXT NOT NULL,
+      state TEXT NOT NULL,
+      exit_code INTEGER,
+      cols INTEGER NOT NULL,
+      rows INTEGER NOT NULL,
+      created_at_ms INTEGER NOT NULL,
+      updated_at_ms INTEGER NOT NULL,
+      PRIMARY KEY (machine_id, session_id)
+    );
+
     CREATE TABLE IF NOT EXISTS machines (
       id TEXT PRIMARY KEY,
       name TEXT NOT NULL,

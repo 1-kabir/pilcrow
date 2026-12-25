@@ -2,13 +2,18 @@ pub mod backoff;
 pub mod client;
 pub mod credentials;
 pub mod enrol;
+pub mod keys;
 pub mod protocol;
 pub mod registry;
+pub mod scrollback;
+pub mod shell;
+pub mod terminal;
 
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const NODE_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const DEFAULT_SCROLLBACK_LINES: usize = scrollback::DEFAULT_SCROLLBACK_LINES;
 
 pub fn default_state_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("PILCROW_STATE_DIR") {

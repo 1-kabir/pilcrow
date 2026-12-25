@@ -1,5 +1,55 @@
 use serde::{Deserialize, Serialize};
 
+/// Binary WebSocket frame types for terminal data.
+pub const FRAME_OUTPUT: u8 = 0x01;
+pub const FRAME_INPUT: u8 = 0x02;
+pub const FRAME_SCROLLBACK: u8 = 0x03;
+pub const FRAME_HEADER_LEN: usize = 5;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BinaryFrame {
+    pub kind: u8,
+    pub session_id: u32,
+    pub payload: Vec<u8>,
+}
+
+pub fn encode_binary_frame(kind: u8, session_id: u32, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(FRAME_HEADER_LEN + payload.len());
+    out.push(kind);
+    out.extend_from_slice(&session_id.to_be_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+pub fn decode_binary_frame(data: &[u8]) -> Option<BinaryFrame> {
+    if data.len() < FRAME_HEADER_LEN {
+        return None;
+    }
+    let kind = data[0];
+    if !matches!(kind, FRAME_OUTPUT | FRAME_INPUT | FRAME_SCROLLBACK) {
+        return None;
+    }
+    let session_id = u32::from_be_bytes([data[1], data[2], data[3], data[4]]);
+    Some(BinaryFrame {
+        kind,
+        session_id,
+        payload: data[FRAME_HEADER_LEN..].to_vec(),
+    })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TerminalInfo {
+    pub session_id: u32,
+    pub name: String,
+    pub shell: String,
+    /// "running" or "exited"
+    pub state: String,
+    pub exit_code: Option<i32>,
+    pub cols: u16,
+    pub rows: u16,
+    pub created_at_ms: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum NodeMessage {
@@ -10,6 +60,52 @@ pub enum NodeMessage {
     },
     Heartbeat {
         ts: u64,
+    },
+    /// Sent after connect/reconnect so the panel refreshes its terminal cache.
+    TerminalSync {
+        sessions: Vec<TerminalInfo>,
+    },
+    TerminalCreated {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attach_id: Option<String>,
+        session: TerminalInfo,
+    },
+    TerminalAttached {
+        session_id: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attach_id: Option<String>,
+        state: String,
+        exit_code: Option<i32>,
+        cols: u16,
+        rows: u16,
+    },
+    TerminalState {
+        session_id: u32,
+        state: String,
+        exit_code: Option<i32>,
+    },
+    TerminalExited {
+        session_id: u32,
+        exit_code: Option<i32>,
+    },
+    TerminalClosed {
+        session_id: u32,
+    },
+    TerminalListResult {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        sessions: Vec<TerminalInfo>,
+    },
+    TerminalError {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attach_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<u32>,
+        error: String,
     },
 }
 
@@ -27,6 +123,43 @@ pub enum PanelMessage {
     },
     Error {
         message: String,
+    },
+    TerminalCreate {
+        #[serde(default)]
+        request_id: Option<String>,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        shell: Option<String>,
+        cols: u16,
+        rows: u16,
+    },
+    TerminalAttach {
+        session_id: u32,
+        #[serde(default)]
+        attach_id: Option<String>,
+    },
+    TerminalDetach {
+        session_id: u32,
+    },
+    TerminalResize {
+        session_id: u32,
+        cols: u16,
+        rows: u16,
+    },
+    TerminalClose {
+        session_id: u32,
+    },
+    TerminalKey {
+        session_id: u32,
+        key: String,
+    },
+    TerminalList {
+        #[serde(default)]
+        request_id: Option<String>,
+    },
+    TerminalScrollback {
+        session_id: u32,
     },
 }
 
@@ -75,5 +208,55 @@ mod tests {
         let err: PanelMessage =
             serde_json::from_str(r#"{"type":"error","message":"invalid_json"}"#).unwrap();
         assert_eq!(err, PanelMessage::Error { message: "invalid_json".into() });
+    }
+
+    #[test]
+    fn terminal_control_messages_roundtrip() {
+        let create: PanelMessage = serde_json::from_str(
+            r#"{"type":"terminal_create","request_id":"r1","name":"work","shell":"powershell","cols":120,"rows":40}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            create,
+            PanelMessage::TerminalCreate {
+                request_id: Some("r1".into()),
+                name: Some("work".into()),
+                shell: Some("powershell".into()),
+                cols: 120,
+                rows: 40
+            }
+        );
+
+        let resize: PanelMessage =
+            serde_json::from_str(r#"{"type":"terminal_resize","session_id":7,"cols":80,"rows":24}"#)
+                .unwrap();
+        assert_eq!(resize, PanelMessage::TerminalResize { session_id: 7, cols: 80, rows: 24 });
+
+        let key: PanelMessage =
+            serde_json::from_str(r#"{"type":"terminal_key","session_id":7,"key":"ctrl+c"}"#).unwrap();
+        assert_eq!(key, PanelMessage::TerminalKey { session_id: 7, key: "ctrl+c".into() });
+
+        let exited = NodeMessage::TerminalExited { session_id: 7, exit_code: Some(0) };
+        assert_eq!(
+            serde_json::to_string(&exited).unwrap(),
+            r#"{"type":"terminal_exited","session_id":7,"exit_code":0}"#
+        );
+    }
+
+    #[test]
+    fn binary_frames_roundtrip_and_reject_bad_input() {
+        let frame = encode_binary_frame(FRAME_OUTPUT, 42, b"hello\r\n");
+        assert_eq!(frame[0], FRAME_OUTPUT);
+        assert_eq!(&frame[1..5], &42u32.to_be_bytes());
+        let decoded = decode_binary_frame(&frame).unwrap();
+        assert_eq!(decoded.kind, FRAME_OUTPUT);
+        assert_eq!(decoded.session_id, 42);
+        assert_eq!(decoded.payload, b"hello\r\n");
+
+        assert!(decode_binary_frame(&[1, 2, 3]).is_none());
+        assert!(decode_binary_frame(&[99, 0, 0, 0, 1]).is_none());
+        // Empty payload is valid.
+        let empty = encode_binary_frame(FRAME_INPUT, 1, b"");
+        assert_eq!(decode_binary_frame(&empty).unwrap().payload, b"");
     }
 }
