@@ -442,6 +442,7 @@ pub enum PanelMessage {
     },
     FileZipRange {
         transfer_id: u32,
+        chunk_id: u32,
         offset: u64,
         length: u64,
     },
@@ -578,5 +579,63 @@ mod tests {
         // Empty payload is valid.
         let empty = encode_binary_frame(FRAME_INPUT, 1, b"");
         assert_eq!(decode_binary_frame(&empty).unwrap().payload, b"");
+    }
+
+    #[test]
+    fn file_messages_and_frames_roundtrip() {
+        let list: PanelMessage = serde_json::from_str(
+            r#"{"type":"file_list","request_id":"r1","path":"/home/k","offset":0,"limit":50,"sort":"name","order":"asc","hidden":false,"search":"txt"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            list,
+            PanelMessage::FileList {
+                request_id: Some("r1".into()),
+                path: "/home/k".into(),
+                offset: 0,
+                limit: 50,
+                sort: "name".into(),
+                order: "asc".into(),
+                hidden: false,
+                search: Some("txt".into()),
+            }
+        );
+        let delete: PanelMessage = serde_json::from_str(
+            r#"{"type":"file_delete","request_id":"r2","path":"/tmp/x","recursive":true,"confirm":false}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            delete,
+            PanelMessage::FileDelete {
+                request_id: Some("r2".into()),
+                path: "/tmp/x".into(),
+                recursive: true,
+                confirm: false,
+                follow_symlinks: false,
+            }
+        );
+        let uploaded = NodeMessage::FileUploadStarted {
+            request_id: None,
+            upload_id: "u1".into(),
+            path: "/tmp/x".into(),
+            total_size: 10,
+            received_bytes: 4,
+            resumed: true,
+            restarted: false,
+        };
+        let json = serde_json::to_string(&uploaded).unwrap();
+        assert!(json.contains(r#""type":"file_upload_started""#));
+        assert!(!json.contains("request_id"));
+        assert!(serde_json::from_str::<NodeMessage>(&json).is_ok());
+
+        let frame = encode_file_frame(9, 3, b"chunk");
+        assert_eq!(frame[0], FRAME_FILE_DATA);
+        assert_eq!(frame.len(), FILE_FRAME_HEADER_LEN + 5);
+        let decoded = decode_file_frame(&frame).unwrap();
+        assert_eq!((decoded.transfer_id, decoded.seq), (9, 3));
+        assert_eq!(decoded.payload, b"chunk");
+        assert!(decode_file_frame(&[1, 2, 3]).is_none());
+        assert!(decode_file_frame(&encode_binary_frame(FRAME_OUTPUT, 1, b"x")).is_none());
+        assert!(decode_binary_frame(&frame).is_none());
     }
 }

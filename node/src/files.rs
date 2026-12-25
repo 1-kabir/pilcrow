@@ -1591,25 +1591,26 @@ pub fn handle_file_message(msg: PanelMessage, conn: &mut FileConnection) -> Vec<
         },
         PanelMessage::FileZipRange {
             transfer_id,
+            chunk_id,
             offset,
             length,
         } => match conn.zips.get(&transfer_id).cloned() {
             None => out.push(file_error_out(
                 None,
-                Some(transfer_id),
+                Some(chunk_id),
                 FileOpError::new("not_found", format!("zip transfer {transfer_id} not found")),
             )),
             Some(tmp) => match read_range_file(&tmp, offset, length) {
                 Ok((data, eof)) => {
                     out.push(FileOut::Text(NodeMessage::FileRangeData {
-                        transfer_id,
+                        transfer_id: chunk_id,
                         offset,
                         bytes: data.len() as u32,
                         eof,
                     }));
-                    out.push(FileOut::Binary(encode_file_frame(transfer_id, 0, &data)));
+                    out.push(FileOut::Binary(encode_file_frame(chunk_id, 0, &data)));
                 }
-                Err(e) => out.push(file_error_out(None, Some(transfer_id), e)),
+                Err(e) => out.push(file_error_out(None, Some(chunk_id), e)),
             },
         },
         PanelMessage::FileZipClose { transfer_id } => {
@@ -2809,6 +2810,7 @@ mod tests {
             let outs = handle_file_message(
                 PanelMessage::FileZipRange {
                     transfer_id: 7,
+                    chunk_id: 100 + offset as u32,
                     offset,
                     length: 1024,
                 },
@@ -2824,7 +2826,7 @@ mod tests {
                         eof,
                         ..
                     }) => {
-                        assert_eq!(transfer_id, 7);
+                        assert_eq!(transfer_id, 100 + offset as u32);
                         meta = Some((bytes, eof));
                     }
                     FileOut::Binary(b) => bin = Some(b),
@@ -2833,7 +2835,7 @@ mod tests {
             }
             let (bytes, eof) = meta.expect("range meta");
             let frame = decode_file_frame(&bin.expect("binary frame")).unwrap();
-            assert_eq!(frame.transfer_id, 7);
+            assert_eq!(frame.transfer_id, 100 + offset as u32);
             assert_eq!(frame.payload.len(), bytes as usize);
             streamed.extend_from_slice(&frame.payload);
             offset += bytes as u64;

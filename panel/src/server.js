@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -21,6 +22,15 @@ import {
 } from './tokens.js';
 import { Presence } from './presence.js';
 import { TerminalHub } from './terminals.js';
+import {
+  FileHub,
+  FileError,
+  FILE_CHUNK_SIZE,
+  FILE_RANGE_CHUNK,
+  FILE_LIST_DEFAULT_LIMIT,
+  FILE_TEXT_MAX_BYTES,
+  UPLOAD_ID_RE,
+} from './files.js';
 import { loginPage, machinesPage, tokenPage } from './pages.js';
 import { defaultDbPath, defaultPort, defaultHost } from './config.js';
 
@@ -95,6 +105,180 @@ function redirect(res, location, headers = {}) {
   res.end();
 }
 
+const FILE_ERROR_STATUS = {
+  not_found: 404,
+  machine_not_found: 404,
+  permission_denied: 403,
+  conflict: 409,
+  already_exists: 409,
+  path_traversal: 400,
+  invalid_path: 400,
+  invalid_destination: 400,
+  invalid_request: 400,
+  is_directory: 400,
+  not_directory: 400,
+  offset_mismatch: 409,
+  incomplete_upload: 409,
+  too_large: 413,
+  not_text: 415,
+  range_not_satisfiable: 416,
+  machine_offline: 503,
+  timeout: 504,
+};
+
+function sendFileError(res, err) {
+  const code = err instanceof FileError ? err.code : 'internal_error';
+  const status = FILE_ERROR_STATUS[code] || 500;
+  sendJson(res, status, {
+    error: code,
+    code,
+    message: err?.message ?? 'file error',
+    path: err?.extra?.path ?? null,
+    expected_offset: err?.extra?.expected_offset ?? null,
+  });
+}
+
+function readRawBody(req, maxBytes) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    let failed = false;
+    req.on('data', (chunk) => {
+      if (failed) return;
+      size += chunk.length;
+      if (size > maxBytes) {
+        failed = true;
+        reject(new FileError('too_large', `request body exceeds ${maxBytes} bytes`));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      if (!failed) resolve(Buffer.concat(chunks));
+    });
+    req.on('error', (err) => {
+      if (!failed) reject(err);
+    });
+  });
+}
+
+async function readJsonBody(req, maxBytes = FILE_TEXT_MAX_BYTES + 64 * 1024) {
+  const raw = await readRawBody(req, maxBytes);
+  if (!raw.length) return {};
+  let parsed;
+  try {
+    parsed = JSON.parse(raw.toString('utf8'));
+  } catch {
+    throw new FileError('invalid_request', 'invalid JSON body');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new FileError('invalid_request', 'JSON body must be an object');
+  }
+  return parsed;
+}
+
+const FILE_MIME = {
+  '.txt': 'text/plain; charset=utf-8',
+  '.md': 'text/markdown; charset=utf-8',
+  '.markdown': 'text/markdown; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.yaml': 'text/plain; charset=utf-8',
+  '.yml': 'text/plain; charset=utf-8',
+  '.toml': 'text/plain; charset=utf-8',
+  '.ini': 'text/plain; charset=utf-8',
+  '.conf': 'text/plain; charset=utf-8',
+  '.log': 'text/plain; charset=utf-8',
+  '.csv': 'text/csv; charset=utf-8',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.bmp': 'image/bmp',
+  '.ico': 'image/x-icon',
+  '.mp4': 'video/mp4',
+  '.m4v': 'video/mp4',
+  '.webm': 'video/webm',
+  '.mov': 'video/quicktime',
+  '.mkv': 'video/x-matroska',
+  '.mp3': 'audio/mpeg',
+  '.m4a': 'audio/mp4',
+  '.wav': 'audio/wav',
+  '.ogg': 'audio/ogg',
+  '.flac': 'audio/flac',
+  '.pdf': 'application/pdf',
+};
+// Types that can execute script in the panel origin are never served inline.
+const UNSAFE_INLINE_EXT = new Set([
+  '.html',
+  '.htm',
+  '.xhtml',
+  '.xht',
+  '.svg',
+  '.svgz',
+  '.js',
+  '.mjs',
+  '.cjs',
+  '.xml',
+  '.xsl',
+  '.xslt',
+  '.css',
+  '.swf',
+]);
+
+function fileExtension(filePath) {
+  const base = String(filePath).split(/[\\/]/).pop() || '';
+  const idx = base.lastIndexOf('.');
+  return idx > 0 ? base.slice(idx).toLowerCase() : '';
+}
+
+function safeDisposition(kind, name) {
+  const clean = String(name)
+    .replace(/[^\x20-\x7e]/g, '_')
+    .replace(/[\r\n"\\]/g, '_');
+  return `${kind}; filename="${clean}"`;
+}
+
+function previewTypeFor(filePath) {
+  const ext = fileExtension(filePath);
+  const base = String(filePath).split(/[\\/]/).pop() || 'file';
+  if (UNSAFE_INLINE_EXT.has(ext)) {
+    return {
+      contentType: 'application/octet-stream',
+      disposition: safeDisposition('attachment', base),
+    };
+  }
+  return {
+    contentType: FILE_MIME[ext] || 'application/octet-stream',
+    disposition: safeDisposition('inline', base),
+  };
+}
+
+function parseRangeHeader(header, size) {
+  if (!header) return { start: 0, end: Math.max(0, size - 1), status: 200 };
+  const match = /^bytes=(\d*)-(\d*)$/.exec(String(header).trim());
+  if (!match || (match[1] === '' && match[2] === '')) {
+    throw new FileError('range_not_satisfiable', 'unsupported range header');
+  }
+  if (size === 0) {
+    throw new FileError('range_not_satisfiable', 'file is empty');
+  }
+  if (match[1] === '') {
+    const suffix = Number(match[2]);
+    if (!Number.isSafeInteger(suffix) || suffix <= 0) {
+      throw new FileError('range_not_satisfiable', 'invalid suffix range');
+    }
+    return { start: Math.max(0, size - suffix), end: size - 1, status: 206 };
+  }
+  const start = Number(match[1]);
+  const end = match[2] === '' ? size - 1 : Math.min(Number(match[2]), size - 1);
+  if (!Number.isSafeInteger(start) || start >= size || end < start) {
+    throw new FileError('range_not_satisfiable', 'range out of bounds');
+  }
+  return { start, end, status: 206 };
+}
+
 export function createPanel({
   db,
   offlineAfterMs = Number(process.env.PILCROW_OFFLINE_AFTER_MS || 30_000),
@@ -106,6 +290,7 @@ export function createPanel({
   if (!db) throw new Error('createPanel requires a db');
   const presence = new Presence(db, { offlineAfterMs, now });
   const terminals = new TerminalHub(db, { now });
+  const files = new FileHub({ now });
   const wss = new WebSocketServer({ noServer: true });
   const browserWss = new WebSocketServer({ noServer: true });
 
@@ -118,6 +303,391 @@ export function createPanel({
 
   function wsSend(ws, msg) {
     if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
+  }
+
+  async function streamChunks(res, start, end, pull) {
+    let pos = start;
+    let closed = false;
+    const onClose = () => {
+      closed = true;
+    };
+    res.on('close', onClose);
+    try {
+      while (pos <= end && !res.destroyed && !closed) {
+        const len = Math.min(FILE_RANGE_CHUNK, end - pos + 1);
+        const chunk = await pull(pos, len);
+        if (!chunk || !chunk.data || chunk.data.length === 0) break;
+        pos += chunk.data.length;
+        if (!res.write(chunk.data)) {
+          await new Promise((resolve) => {
+            const done = () => {
+              res.off('drain', done);
+              res.off('close', done);
+              resolve();
+            };
+            res.once('drain', done);
+            res.once('close', done);
+          });
+        }
+        if (chunk.eof) break;
+      }
+    } finally {
+      res.off('close', onClose);
+    }
+  }
+
+  async function handleFileRequest(req, res, url, method) {
+    const pathname = url.pathname;
+    const requireMachineId = (id) => {
+      if (!id || typeof id !== 'string') {
+        throw new FileError('invalid_request', 'machine_id required');
+      }
+      const machine = getMachine(db, id);
+      if (!machine) throw new FileError('machine_not_found', `unknown machine: ${id}`);
+      return id;
+    };
+
+    if (pathname === '/api/files/list' && method === 'GET') {
+      const machineId = requireMachineId(url.searchParams.get('machine_id'));
+      const filePath = url.searchParams.get('path');
+      if (!filePath) throw new FileError('invalid_request', 'path required');
+      const offset = Math.max(0, Number.parseInt(url.searchParams.get('offset') || '0', 10) || 0);
+      const limit = Math.max(
+        0,
+        Number.parseInt(url.searchParams.get('limit') || String(FILE_LIST_DEFAULT_LIMIT), 10) || 0
+      );
+      const hiddenParam = url.searchParams.get('hidden');
+      const result = await files.request(machineId, {
+        type: 'file_list',
+        path: filePath,
+        offset,
+        limit,
+        sort: url.searchParams.get('sort') || 'name',
+        order: url.searchParams.get('order') || 'asc',
+        hidden: hiddenParam === '1' || hiddenParam === 'true',
+        search: url.searchParams.get('search') || null,
+      });
+      return sendJson(res, 200, result);
+    }
+
+    if (pathname === '/api/files/stat' && method === 'GET') {
+      const machineId = requireMachineId(url.searchParams.get('machine_id'));
+      const filePath = url.searchParams.get('path');
+      if (!filePath) throw new FileError('invalid_request', 'path required');
+      return sendJson(
+        res,
+        200,
+        await files.request(machineId, { type: 'file_stat', path: filePath })
+      );
+    }
+
+    if (pathname === '/api/files/read' && method === 'GET') {
+      const machineId = requireMachineId(url.searchParams.get('machine_id'));
+      const filePath = url.searchParams.get('path');
+      if (!filePath) throw new FileError('invalid_request', 'path required');
+      return sendJson(
+        res,
+        200,
+        await files.request(machineId, { type: 'file_read', path: filePath })
+      );
+    }
+
+    if (pathname === '/api/files/save' && method === 'POST') {
+      const body = await readJsonBody(req);
+      const machineId = requireMachineId(body.machine_id);
+      if (typeof body.path !== 'string' || !body.path) {
+        throw new FileError('invalid_request', 'path required');
+      }
+      if (typeof body.content !== 'string') {
+        throw new FileError('invalid_request', 'content must be a string');
+      }
+      if (Buffer.byteLength(body.content, 'utf8') > FILE_TEXT_MAX_BYTES) {
+        throw new FileError('too_large', `content exceeds ${FILE_TEXT_MAX_BYTES} bytes`, {
+          path: body.path,
+        });
+      }
+      const expectedMtime =
+        body.expected_mtime_ms === undefined || body.expected_mtime_ms === null
+          ? null
+          : Number(body.expected_mtime_ms);
+      if (expectedMtime !== null && !Number.isSafeInteger(expectedMtime)) {
+        throw new FileError('invalid_request', 'expected_mtime_ms must be an integer');
+      }
+      const expectedHash =
+        body.expected_hash === undefined || body.expected_hash === null
+          ? null
+          : String(body.expected_hash);
+      const result = await files.request(machineId, {
+        type: 'file_save',
+        path: body.path,
+        content: body.content,
+        expected_mtime_ms: expectedMtime,
+        expected_hash: expectedHash,
+        force: Boolean(body.force),
+      });
+      return sendJson(res, 200, result);
+    }
+
+    if (pathname === '/api/files/create' && method === 'POST') {
+      const body = await readJsonBody(req);
+      const machineId = requireMachineId(body.machine_id);
+      if (typeof body.path !== 'string' || !body.path) {
+        throw new FileError('invalid_request', 'path required');
+      }
+      const kind = body.kind === 'folder' || body.kind === 'dir' ? 'folder' : 'file';
+      return sendJson(
+        res,
+        200,
+        await files.request(machineId, { type: 'file_create', path: body.path, kind })
+      );
+    }
+
+    if (pathname === '/api/files/rename' && method === 'POST') {
+      const body = await readJsonBody(req);
+      const machineId = requireMachineId(body.machine_id);
+      if (typeof body.path !== 'string' || !body.path || typeof body.new_name !== 'string') {
+        throw new FileError('invalid_request', 'path and new_name required');
+      }
+      return sendJson(
+        res,
+        200,
+        await files.request(machineId, {
+          type: 'file_rename',
+          path: body.path,
+          new_name: body.new_name,
+        })
+      );
+    }
+
+    if (pathname === '/api/files/move' && method === 'POST') {
+      const body = await readJsonBody(req);
+      const machineId = requireMachineId(body.machine_id);
+      if (typeof body.src !== 'string' || !body.src || typeof body.dest !== 'string' || !body.dest) {
+        throw new FileError('invalid_request', 'src and dest required');
+      }
+      return sendJson(
+        res,
+        200,
+        await files.request(machineId, { type: 'file_move', src: body.src, dest: body.dest })
+      );
+    }
+
+    if (pathname === '/api/files/copy' && method === 'POST') {
+      const body = await readJsonBody(req);
+      const machineId = requireMachineId(body.machine_id);
+      if (typeof body.src !== 'string' || !body.src || typeof body.dest !== 'string' || !body.dest) {
+        throw new FileError('invalid_request', 'src and dest required');
+      }
+      return sendJson(
+        res,
+        200,
+        await files.request(machineId, {
+          type: 'file_copy',
+          src: body.src,
+          dest: body.dest,
+          recursive: Boolean(body.recursive),
+        })
+      );
+    }
+
+    if (pathname === '/api/files/delete' && method === 'POST') {
+      const body = await readJsonBody(req);
+      const machineId = requireMachineId(body.machine_id);
+      if (typeof body.path !== 'string' || !body.path) {
+        throw new FileError('invalid_request', 'path required');
+      }
+      return sendJson(
+        res,
+        200,
+        await files.request(machineId, {
+          type: 'file_delete',
+          path: body.path,
+          recursive: Boolean(body.recursive),
+          confirm: Boolean(body.confirm),
+          follow_symlinks: Boolean(body.follow_symlinks),
+        })
+      );
+    }
+
+    if (pathname === '/api/files/upload/start' && method === 'POST') {
+      const body = await readJsonBody(req);
+      const machineId = requireMachineId(body.machine_id);
+      if (typeof body.path !== 'string' || !body.path) {
+        throw new FileError('invalid_request', 'path required');
+      }
+      if (!Number.isSafeInteger(body.total_size) || body.total_size < 0) {
+        throw new FileError('invalid_request', 'total_size must be a non-negative integer');
+      }
+      let uploadId = body.upload_id;
+      if (uploadId === undefined || uploadId === null || uploadId === '') {
+        uploadId = crypto.randomBytes(12).toString('hex');
+      }
+      uploadId = String(uploadId);
+      if (!UPLOAD_ID_RE.test(uploadId)) {
+        throw new FileError('invalid_request', 'invalid upload_id');
+      }
+      const result = await files.request(machineId, {
+        type: 'file_upload_start',
+        upload_id: uploadId,
+        path: body.path,
+        total_size: body.total_size,
+        overwrite: Boolean(body.overwrite),
+      });
+      return sendJson(res, 200, { ...result, chunk_size: FILE_CHUNK_SIZE });
+    }
+
+    if (pathname === '/api/files/upload/chunk' && method === 'POST') {
+      const machineId = requireMachineId(url.searchParams.get('machine_id'));
+      const uploadId = url.searchParams.get('upload_id') || '';
+      if (!UPLOAD_ID_RE.test(uploadId)) {
+        throw new FileError('invalid_request', 'invalid upload_id');
+      }
+      const filePath = url.searchParams.get('path');
+      if (!filePath) throw new FileError('invalid_request', 'path required');
+      const offset = Number(url.searchParams.get('offset'));
+      const totalSize = Number(url.searchParams.get('total_size'));
+      if (!Number.isSafeInteger(offset) || offset < 0) {
+        throw new FileError('invalid_request', 'offset must be a non-negative integer');
+      }
+      if (!Number.isSafeInteger(totalSize) || totalSize < 0) {
+        throw new FileError('invalid_request', 'total_size must be a non-negative integer');
+      }
+      const lastParam = url.searchParams.get('last');
+      const raw = await readRawBody(req, FILE_CHUNK_SIZE);
+      const result = await files.request(machineId, {
+        type: 'file_upload_chunk',
+        upload_id: uploadId,
+        path: filePath,
+        offset,
+        total_size: totalSize,
+        data_b64: raw.toString('base64'),
+        last: lastParam === '1' || lastParam === 'true',
+      });
+      return sendJson(res, 200, result);
+    }
+
+    if (pathname === '/api/files/upload/abort' && method === 'POST') {
+      const body = await readJsonBody(req);
+      const machineId = requireMachineId(body.machine_id);
+      const uploadId = String(body.upload_id || '');
+      if (!UPLOAD_ID_RE.test(uploadId)) {
+        throw new FileError('invalid_request', 'invalid upload_id');
+      }
+      if (typeof body.path !== 'string' || !body.path) {
+        throw new FileError('invalid_request', 'path required');
+      }
+      return sendJson(
+        res,
+        200,
+        await files.request(machineId, {
+          type: 'file_upload_abort',
+          upload_id: uploadId,
+          path: body.path,
+        })
+      );
+    }
+
+    if (pathname === '/api/files/upload/status' && method === 'GET') {
+      const machineId = requireMachineId(url.searchParams.get('machine_id'));
+      const uploadId = url.searchParams.get('upload_id') || '';
+      if (!UPLOAD_ID_RE.test(uploadId)) {
+        throw new FileError('invalid_request', 'invalid upload_id');
+      }
+      const filePath = url.searchParams.get('path');
+      if (!filePath) throw new FileError('invalid_request', 'path required');
+      const totalSize = Number(url.searchParams.get('total_size') || '0');
+      if (!Number.isSafeInteger(totalSize) || totalSize < 0) {
+        throw new FileError('invalid_request', 'total_size must be a non-negative integer');
+      }
+      return sendJson(
+        res,
+        200,
+        await files.request(machineId, {
+          type: 'file_upload_status',
+          upload_id: uploadId,
+          path: filePath,
+          total_size: totalSize,
+        })
+      );
+    }
+
+    if (pathname === '/api/files/download' && method === 'GET') {
+      const machineId = requireMachineId(url.searchParams.get('machine_id'));
+      const filePath = url.searchParams.get('path');
+      if (!filePath) throw new FileError('invalid_request', 'path required');
+      const stat = await files.request(machineId, { type: 'file_stat', path: filePath });
+      if (stat.kind === 'dir') {
+        throw new FileError('is_directory', `is a directory: ${filePath}`, { path: filePath });
+      }
+      const size = stat.size;
+      let range;
+      try {
+        range = parseRangeHeader(req.headers.range, size);
+      } catch (err) {
+        if (err instanceof FileError) {
+          res.writeHead(416, {
+            'content-type': 'application/json; charset=utf-8',
+            'content-range': `bytes */${size}`,
+            'accept-ranges': 'bytes',
+          });
+          res.end(JSON.stringify({ error: err.code, message: err.message }));
+          return;
+        }
+        throw err;
+      }
+      const { contentType, disposition } = previewTypeFor(filePath);
+      const headers = {
+        'content-type': contentType,
+        'content-disposition': disposition,
+        'accept-ranges': 'bytes',
+        'cache-control': 'no-store',
+        'x-content-type-options': 'nosniff',
+        'content-length': String(size === 0 ? 0 : range.end - range.start + 1),
+      };
+      if (range.status === 206) {
+        headers['content-range'] = `bytes ${range.start}-${range.end}/${size}`;
+      }
+      res.writeHead(range.status, headers);
+      if (size === 0) {
+        res.end();
+        return;
+      }
+      await streamChunks(res, range.start, range.end, (offset, length) =>
+        files.rangeRead(machineId, filePath, offset, length)
+      );
+      if (!res.writableEnded) res.end();
+      return;
+    }
+
+    if (pathname === '/api/files/zip' && method === 'GET') {
+      const machineId = requireMachineId(url.searchParams.get('machine_id'));
+      const folderPath = url.searchParams.get('path');
+      if (!folderPath) throw new FileError('invalid_request', 'path required');
+      const zip = await files.startZip(machineId, folderPath);
+      const base = String(folderPath).split(/[\\/]/).filter(Boolean).pop() || 'folder';
+      try {
+        res.writeHead(200, {
+          'content-type': 'application/zip',
+          'content-disposition': safeDisposition('attachment', `${base}.zip`),
+          'content-length': String(zip.size),
+          'cache-control': 'no-store',
+          'x-content-type-options': 'nosniff',
+        });
+        if (zip.size === 0) {
+          res.end();
+          return;
+        }
+        await streamChunks(res, 0, zip.size - 1, (offset, length) =>
+          files.readZipRange(machineId, zip.transferId, offset, length)
+        );
+        if (!res.writableEnded) res.end();
+      } finally {
+        files.closeZip(machineId, zip.transferId);
+      }
+      return;
+    }
+
+    return sendJson(res, 404, { error: 'not_found' });
   }
 
   async function handleRequest(req, res) {
@@ -186,6 +756,22 @@ export function createPanel({
         now: now(),
       });
       return sendHtml(res, 200, tokenPage(user, created.token, created.expiresAt));
+    }
+
+    if (pathname.startsWith('/api/files')) {
+      const { user } = sessionFromReq(req);
+      if (!user) return sendJson(res, 401, { error: 'unauthorized' });
+      try {
+        return await handleFileRequest(req, res, url, method);
+      } catch (err) {
+        if (res.headersSent) {
+          console.error('file request error after headers:', err);
+          if (!res.writableEnded) res.end();
+          return;
+        }
+        if (!(err instanceof FileError)) console.error('file request error:', err);
+        return sendFileError(res, err);
+      }
     }
 
     if (pathname === '/api/machines' && method === 'GET') {
@@ -324,6 +910,7 @@ export function createPanel({
     const machineId = machine.id;
     presence.attach(machineId, ws);
     terminals.attachNode(machineId, ws);
+    files.attachNode(machineId, ws);
     wsSend(ws, {
       type: 'welcome',
       machine_id: machineId,
@@ -332,6 +919,7 @@ export function createPanel({
 
     ws.on('message', (data, isBinary) => {
       if (isBinary) {
+        if (files.handleNodeBinary(machineId, data)) return;
         terminals.handleNodeBinary(machineId, data);
         return;
       }
@@ -343,6 +931,10 @@ export function createPanel({
         return;
       }
       if (!msg || typeof msg !== 'object') return;
+      if (typeof msg.type === 'string' && msg.type.startsWith('file_')) {
+        files.handleNodeMessage(machineId, ws, msg);
+        return;
+      }
       if (typeof msg.type === 'string' && msg.type.startsWith('terminal_')) {
         terminals.handleNodeMessage(machineId, ws, msg);
         return;
@@ -364,6 +956,7 @@ export function createPanel({
     });
 
     ws.on('close', () => {
+      files.detachNode(machineId, ws);
       terminals.detachNode(machineId, ws);
       presence.detach(machineId, ws);
     });
@@ -412,6 +1005,7 @@ export function createPanel({
 
   function close() {
     clearInterval(sweepTimer);
+    files.closeAll();
     for (const ws of [...wss.clients, ...browserWss.clients]) {
       try {
         ws.terminate();
@@ -426,7 +1020,7 @@ export function createPanel({
     });
   }
 
-  return { server, wss, browserWss, presence, terminals, db, listen, close, heartbeatIntervalMs };
+  return { server, wss, browserWss, presence, terminals, files, db, listen, close, heartbeatIntervalMs };
 }
 
 async function main() {
