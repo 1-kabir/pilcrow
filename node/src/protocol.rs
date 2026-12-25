@@ -8,6 +8,48 @@ pub const FRAME_HEADER_LEN: usize = 5;
 /// File range chunk data frame: `[kind u8][transfer_id u32 BE][seq u32 BE]` + payload.
 pub const FRAME_FILE_DATA: u8 = 0x10;
 pub const FILE_FRAME_HEADER_LEN: usize = 9;
+/// Browser screencast JPEG frame: `[kind u8][seq u32 BE][ts_ms u64 BE][width u16 BE][height u16 BE]` + JPEG.
+pub const FRAME_BROWSER: u8 = 0x20;
+pub const BROWSER_FRAME_HEADER_LEN: usize = 17;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowserFrame {
+    pub seq: u32,
+    pub ts_ms: u64,
+    pub width: u16,
+    pub height: u16,
+    pub data: Vec<u8>,
+}
+
+pub fn encode_browser_frame(frame: &BrowserFrame) -> Vec<u8> {
+    let mut out = Vec::with_capacity(BROWSER_FRAME_HEADER_LEN + frame.data.len());
+    out.push(FRAME_BROWSER);
+    out.extend_from_slice(&frame.seq.to_be_bytes());
+    out.extend_from_slice(&frame.ts_ms.to_be_bytes());
+    out.extend_from_slice(&frame.width.to_be_bytes());
+    out.extend_from_slice(&frame.height.to_be_bytes());
+    out.extend_from_slice(&frame.data);
+    out
+}
+
+pub fn decode_browser_frame(data: &[u8]) -> Option<BrowserFrame> {
+    if data.len() < BROWSER_FRAME_HEADER_LEN || data[0] != FRAME_BROWSER {
+        return None;
+    }
+    let seq = u32::from_be_bytes([data[1], data[2], data[3], data[4]]);
+    let ts_ms = u64::from_be_bytes([
+        data[5], data[6], data[7], data[8], data[9], data[10], data[11], data[12],
+    ]);
+    let width = u16::from_be_bytes([data[13], data[14]]);
+    let height = u16::from_be_bytes([data[15], data[16]]);
+    Some(BrowserFrame {
+        seq,
+        ts_ms,
+        width,
+        height,
+        data: data[BROWSER_FRAME_HEADER_LEN..].to_vec(),
+    })
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileFrame {
@@ -169,6 +211,173 @@ pub struct ProcessInfo {
     pub parent_pid: Option<u32>,
 }
 
+/// One browser profile found in a Chromium-family user data directory.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BrowserProfileInfo {
+    /// Profile directory name, for example `Default` or `Profile 1`.
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    pub is_default: bool,
+    pub is_last_used: bool,
+    /// True when the profile root shows an active browser lock (running browser).
+    pub locked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock_pid: Option<u32>,
+    /// True for a labelled fallback profile, never for the user's real profile.
+    pub is_fallback: bool,
+}
+
+/// One detected Chromium-family browser. Uninstalled browsers are listed with
+/// `installed: false` and no path so callers can show what was checked.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BrowserInfo {
+    pub id: String,
+    pub name: String,
+    /// `brave`, `chrome`, `edge` or `chromium`.
+    pub family: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    pub installed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_root: Option<String>,
+    pub profiles: Vec<BrowserProfileInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BrowserTab {
+    pub tab_id: String,
+    pub title: String,
+    pub url: String,
+    pub active: bool,
+}
+
+/// Effective screencast settings for a quality preset.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BrowserQualitySettings {
+    pub fps: u32,
+    /// 0 means native/full width (no maxWidth sent to CDP).
+    pub max_width: u32,
+    /// 0 means native/full height (no maxHeight sent to CDP).
+    pub max_height: u32,
+    pub jpeg_quality: u8,
+}
+
+/// Loopback-only CDP endpoint info. The host is always a loopback literal.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BrowserCdpInfo {
+    pub host: String,
+    pub port: u16,
+    pub loopback_only: bool,
+}
+
+/// Browser session state. `state`: `idle`, `running`, `attached` or `crashed`.
+/// `profile_mode`: `none`, `real`, `fallback` or `existing`. `audio` is always
+/// false: the screencast has no audio channel.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BrowserSessionInfo {
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_path: Option<String>,
+    pub profile_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_profile_id: Option<String>,
+    pub profile_locked: bool,
+    /// `headful`, `headless` or `none` when no browser is running.
+    pub display: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_note: Option<String>,
+    /// True when attached to a browser the node did not launch.
+    pub attached: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cdp: Option<BrowserCdpInfo>,
+    /// `smooth`, `balanced`, `sharp` or `auto`.
+    pub quality_mode: String,
+    /// Effective preset after Auto adaptation: `smooth`, `balanced` or `sharp`.
+    pub quality_preset: String,
+    pub quality: BrowserQualitySettings,
+    pub audio: bool,
+    pub tabs: Vec<BrowserTab>,
+    #[serde(default)]
+    pub active_tab_id: Option<String>,
+    pub screencast: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crashed_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crashed_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crashed_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct BrowserTouchPoint {
+    pub x: f64,
+    pub y: f64,
+    #[serde(default)]
+    pub id: Option<u32>,
+}
+
+/// Logical browser input. Encoded to CDP `Input.*` commands by the node.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum BrowserInputEvent {
+    Click {
+        x: f64,
+        y: f64,
+        #[serde(default)]
+        button: Option<String>,
+        #[serde(default)]
+        click_count: Option<u32>,
+        #[serde(default)]
+        modifiers: Vec<String>,
+    },
+    Move {
+        x: f64,
+        y: f64,
+        #[serde(default)]
+        modifiers: Vec<String>,
+    },
+    Scroll {
+        x: f64,
+        y: f64,
+        #[serde(default)]
+        delta_x: f64,
+        #[serde(default)]
+        delta_y: f64,
+        #[serde(default)]
+        modifiers: Vec<String>,
+    },
+    Touch {
+        /// `start`, `move`, `end` or `cancel`.
+        phase: String,
+        points: Vec<BrowserTouchPoint>,
+        #[serde(default)]
+        modifiers: Vec<String>,
+    },
+    Type {
+        text: String,
+    },
+    Key {
+        key: String,
+        #[serde(default)]
+        modifiers: Vec<String>,
+    },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TerminalInfo {
     pub session_id: u32,
@@ -293,6 +502,97 @@ pub enum NodeMessage {
         request_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pid: Option<u32>,
+        code: String,
+        message: String,
+    },
+    BrowserDetected {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        browsers: Vec<BrowserInfo>,
+    },
+    BrowserLaunched {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        session: BrowserSessionInfo,
+    },
+    BrowserAttached {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        session: BrowserSessionInfo,
+    },
+    BrowserRelaunched {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        session: BrowserSessionInfo,
+    },
+    BrowserStatusResult {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        session: BrowserSessionInfo,
+    },
+    BrowserClosed {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        closed: bool,
+        verified: bool,
+        /// `launched`, `attached` or `none`.
+        mode: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pid: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+    },
+    BrowserTabsResult {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        tabs: Vec<BrowserTab>,
+        #[serde(default)]
+        active_tab_id: Option<String>,
+    },
+    BrowserNavigated {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        tab_id: String,
+        action: String,
+        url: String,
+        can_go_back: bool,
+        can_go_forward: bool,
+    },
+    BrowserInputResult {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        ok: bool,
+    },
+    BrowserQualityResult {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        mode: String,
+        preset: String,
+        quality: BrowserQualitySettings,
+        auto: bool,
+    },
+    BrowserScreencastResult {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        enabled: bool,
+    },
+    /// Push: the browser exited or its CDP connection was lost unexpectedly.
+    BrowserCrashed {
+        reason: String,
+        message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
+    },
+    /// Push: Auto quality changed the effective preset.
+    BrowserQualityChanged {
+        mode: String,
+        preset: String,
+        quality: BrowserQualitySettings,
+        reason: String,
+    },
+    BrowserError {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
         code: String,
         message: String,
     },
@@ -445,7 +745,7 @@ pub enum NodeMessage {
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum PanelMessage {
     Welcome {
@@ -533,6 +833,86 @@ pub enum PanelMessage {
         force: bool,
         #[serde(default)]
         confirm: bool,
+    },
+    BrowserDetect {
+        #[serde(default)]
+        request_id: Option<String>,
+    },
+    BrowserLaunch {
+        #[serde(default)]
+        request_id: Option<String>,
+        browser_id: String,
+        #[serde(default)]
+        profile_id: Option<String>,
+        #[serde(default)]
+        allow_fallback: bool,
+        #[serde(default)]
+        headless: Option<bool>,
+        #[serde(default)]
+        window_width: Option<u32>,
+        #[serde(default)]
+        window_height: Option<u32>,
+    },
+    BrowserAttach {
+        #[serde(default)]
+        request_id: Option<String>,
+        #[serde(default)]
+        port: Option<u16>,
+        #[serde(default)]
+        ws_url: Option<String>,
+        #[serde(default)]
+        browser_id: Option<String>,
+        #[serde(default)]
+        profile_id: Option<String>,
+    },
+    BrowserRelaunch {
+        #[serde(default)]
+        request_id: Option<String>,
+    },
+    BrowserClose {
+        #[serde(default)]
+        request_id: Option<String>,
+    },
+    BrowserStatus {
+        #[serde(default)]
+        request_id: Option<String>,
+    },
+    BrowserTabs {
+        #[serde(default)]
+        request_id: Option<String>,
+        action: String,
+        #[serde(default)]
+        tab_id: Option<String>,
+        #[serde(default)]
+        url: Option<String>,
+    },
+    BrowserNavigate {
+        #[serde(default)]
+        request_id: Option<String>,
+        #[serde(default)]
+        tab_id: Option<String>,
+        action: String,
+        #[serde(default)]
+        url: Option<String>,
+    },
+    BrowserInput {
+        #[serde(default)]
+        request_id: Option<String>,
+        #[serde(default)]
+        tab_id: Option<String>,
+        event: BrowserInputEvent,
+    },
+    BrowserQuality {
+        #[serde(default)]
+        request_id: Option<String>,
+        mode: String,
+        #[serde(default)]
+        preset: Option<String>,
+    },
+    BrowserScreencast {
+        #[serde(default)]
+        request_id: Option<String>,
+        enabled: bool,
     },
     FileList {
         #[serde(default)]
@@ -857,6 +1237,138 @@ mod tests {
         assert!(decode_file_frame(&[1, 2, 3]).is_none());
         assert!(decode_file_frame(&encode_binary_frame(FRAME_OUTPUT, 1, b"x")).is_none());
         assert!(decode_binary_frame(&frame).is_none());
+    }
+
+    #[test]
+    fn browser_messages_and_frames_roundtrip() {
+        let launch: PanelMessage = serde_json::from_str(
+            r#"{"type":"browser_launch","request_id":"b1","browser_id":"brave","profile_id":"Default","allow_fallback":true,"window_width":1280,"window_height":720}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            launch,
+            PanelMessage::BrowserLaunch {
+                request_id: Some("b1".into()),
+                browser_id: "brave".into(),
+                profile_id: Some("Default".into()),
+                allow_fallback: true,
+                headless: None,
+                window_width: Some(1280),
+                window_height: Some(720),
+            }
+        );
+        // Input defaults: event payload decodes by `kind`.
+        let input: PanelMessage = serde_json::from_str(
+            r#"{"type":"browser_input","request_id":"i1","event":{"kind":"click","x":10,"y":20,"button":"left"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            input,
+            PanelMessage::BrowserInput {
+                request_id: Some("i1".into()),
+                tab_id: None,
+                event: BrowserInputEvent::Click {
+                    x: 10.0,
+                    y: 20.0,
+                    button: Some("left".into()),
+                    click_count: None,
+                    modifiers: vec![],
+                },
+            }
+        );
+        let key: PanelMessage = serde_json::from_str(
+            r#"{"type":"browser_input","event":{"kind":"key","key":"Enter","modifiers":["ctrl"]}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            key,
+            PanelMessage::BrowserInput {
+                request_id: None,
+                tab_id: None,
+                event: BrowserInputEvent::Key {
+                    key: "Enter".into(),
+                    modifiers: vec!["ctrl".into()],
+                },
+            }
+        );
+
+        let session = BrowserSessionInfo {
+            state: "running".into(),
+            browser_id: Some("brave".into()),
+            browser_name: Some("Brave".into()),
+            profile_id: Some("Default".into()),
+            profile_name: Some("Personal".into()),
+            profile_path: Some("/home/k/.config/BraveSoftware/Brave-Browser/Default".into()),
+            profile_mode: "real".into(),
+            profile_note: None,
+            requested_profile_id: None,
+            profile_locked: false,
+            display: "headless".into(),
+            display_note: Some("no display; headless".into()),
+            attached: false,
+            pid: Some(42),
+            cdp: Some(BrowserCdpInfo {
+                host: "127.0.0.1".into(),
+                port: 9222,
+                loopback_only: true,
+            }),
+            quality_mode: "auto".into(),
+            quality_preset: "balanced".into(),
+            quality: BrowserQualitySettings {
+                fps: 20,
+                max_width: 1920,
+                max_height: 1080,
+                jpeg_quality: 72,
+            },
+            audio: false,
+            tabs: vec![BrowserTab {
+                tab_id: "t1".into(),
+                title: "Example".into(),
+                url: "https://example.com".into(),
+                active: true,
+            }],
+            active_tab_id: Some("t1".into()),
+            screencast: true,
+            crashed_reason: None,
+            crashed_message: None,
+            crashed_at_ms: None,
+            exit_code: None,
+        };
+        let launched = NodeMessage::BrowserLaunched {
+            request_id: Some("b1".into()),
+            session,
+        };
+        let json = serde_json::to_string(&launched).unwrap();
+        assert!(json.contains(r#""type":"browser_launched""#));
+        assert_eq!(serde_json::from_str::<NodeMessage>(&json).unwrap(), launched);
+
+        let crashed = NodeMessage::BrowserCrashed {
+            reason: "browser_exited".into(),
+            message: "browser process exited".into(),
+            exit_code: Some(139),
+        };
+        let json = serde_json::to_string(&crashed).unwrap();
+        assert!(json.contains(r#""type":"browser_crashed""#));
+        assert_eq!(serde_json::from_str::<NodeMessage>(&json).unwrap(), crashed);
+
+        let frame = BrowserFrame {
+            seq: 7,
+            ts_ms: 1_700_000_000_000,
+            width: 1280,
+            height: 720,
+            data: vec![0xff, 0xd8, 0xff, 0xd9],
+        };
+        let bytes = encode_browser_frame(&frame);
+        assert_eq!(bytes[0], FRAME_BROWSER);
+        assert_eq!(bytes.len(), BROWSER_FRAME_HEADER_LEN + 4);
+        assert_eq!(decode_browser_frame(&bytes).unwrap(), frame);
+        assert!(decode_browser_frame(&[1, 2, 3]).is_none());
+        let mut wrong = bytes.clone();
+        wrong[0] = 0x01;
+        assert!(decode_browser_frame(&wrong).is_none());
+        // Terminal/file frame decoders reject browser frames.
+        assert!(decode_binary_frame(&bytes).is_none());
+        assert!(decode_file_frame(&bytes).is_none());
     }
 
     #[test]

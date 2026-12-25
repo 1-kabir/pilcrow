@@ -1,0 +1,38 @@
+
+> pilcrow-panel@0.1.0 test
+> node --test test/*.test.js
+
+✔ password hashing and verification (116.949598ms)
+✔ panel login and session lifecycle (99.705632ms)
+✔ browser API relay: detect, launch, locked-profile labels, tabs, navigation, input, quality, errors and offline (455.219626ms)
+✔ browser frames stream to viewer websocket; status pushes, crash, reconnect and relay stop (209.219415ms)
+✔ browser frame relay drops frames for a backed-up viewer and never buffers (0.638947ms)
+✔ files API: auth, machine checks, CRUD relay, error mapping (204.999212ms)
+✔ download honours HTTP Range through the relay and never inlines unsafe types (176.89808ms)
+✔ chunked upload relays progress and stays honest when the machine drops (216.203715ms)
+✔ folder zip streams in chunks and closes the node transfer (146.912039ms)
+✔ presence: online on connect/heartbeat, offline after heartbeat staleness (2.698127ms)
+✔ presence: disconnect marks offline immediately but keeps last seen (1.452162ms)
+✔ isStale handles never-seen and threshold boundaries (0.376095ms)
+✔ closeAll revokes active sockets and marks offline (0.752618ms)
+✔ panel end-to-end: login, enrolment, websocket heartbeat and offline transition (673.681135ms)
+✔ system metrics/process/kill relay, stale semantics, offline cache and reconnect resubscribe (447.243744ms)
+✔ system history keeps five minutes bounded, and subscriptions are refcounted (307.520779ms)
+✔ panel terminal relay: create, attach, scrollback, binary output/input, resize, key, exit, close (234.48663ms)
+✔ session persists across panel browser disconnect and machine offline; explicit close is the only delete (268.215901ms)
+✔ session rename, scrollback request delivery and cap error pass-through (195.138459ms)
+✔ node restart reports lost sessions honestly and clears stale cache rows (161.391423ms)
+✔ terminal binary frame encoding is bounded and rejects unknown frames (0.441087ms)
+✔ terminal websocket requires panel login and a known machine (129.64196ms)
+✔ one-time enrolment token: create, exchange once, reject reuse (2.010728ms)
+✔ expired token is rejected and stays unused (0.584533ms)
+✔ unknown token and malformed enrolment requests are rejected (0.924552ms)
+✔ per-machine key validation and revocation (0.68378ms)
+ℹ tests 26
+ℹ suites 0
+ℹ pass 26
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 4670.671742

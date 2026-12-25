@@ -23,6 +23,7 @@ import {
 import { Presence } from './presence.js';
 import { TerminalHub } from './terminals.js';
 import { SystemHub, SystemError } from './system.js';
+import { BrowserHub, BrowserError, BROWSER_QUALITY_MODES } from './browser.js';
 import {
   FileHub,
   FileError,
@@ -164,6 +165,44 @@ function sendSystemError(res, err) {
     code,
     message: err?.message ?? 'system error',
     pid: err?.extra?.pid ?? null,
+  });
+}
+
+const BROWSER_ERROR_STATUS = {
+  machine_not_found: 404,
+  browser_not_found: 404,
+  browser_not_installed: 404,
+  profile_not_found: 404,
+  tab_not_found: 404,
+  invalid_request: 400,
+  invalid_url: 400,
+  invalid_input: 400,
+  profile_locked: 409,
+  already_running: 409,
+  already_closing: 409,
+  not_running: 409,
+  no_history: 409,
+  no_tabs: 409,
+  relaunch_unavailable: 409,
+  cdp_not_local: 403,
+  machine_offline: 503,
+  cdp_unreachable: 503,
+  queue_full: 503,
+  launch_failed: 500,
+  navigation_failed: 502,
+  cdp_error: 502,
+  close_not_verified: 500,
+  timeout: 504,
+  unsupported: 501,
+};
+
+function sendBrowserError(res, err) {
+  const code = err?.code || 'internal_error';
+  const status = BROWSER_ERROR_STATUS[code] || 500;
+  sendJson(res, status, {
+    error: code,
+    code,
+    message: err?.message ?? 'browser error',
   });
 }
 
@@ -315,6 +354,7 @@ export function createPanel({
   sweepIntervalMs = Number(process.env.PILCROW_SWEEP_INTERVAL_MS || 5_000),
   sessionTtlMs = DEFAULT_SESSION_TTL_MS,
   systemStaleAfterMs,
+  browserRequestTimeoutMs,
   now = () => Date.now(),
 } = {}) {
   if (!db) throw new Error('createPanel requires a db');
@@ -325,8 +365,15 @@ export function createPanel({
     now,
     ...(systemStaleAfterMs !== undefined ? { staleAfterMs: systemStaleAfterMs } : {}),
   });
+  const browser = new BrowserHub({
+    now,
+    ...(browserRequestTimeoutMs !== undefined
+      ? { requestTimeoutMs: browserRequestTimeoutMs }
+      : {}),
+  });
   const wss = new WebSocketServer({ noServer: true });
   const browserWss = new WebSocketServer({ noServer: true });
+  const browserFrameWss = new WebSocketServer({ noServer: true });
 
   function sessionFromReq(req) {
     const cookies = parseCookies(req.headers.cookie);
@@ -836,6 +883,206 @@ export function createPanel({
     return sendJson(res, 404, { error: 'not_found' });
   }
 
+  async function handleBrowserRequest(req, res, url, method) {
+    const pathname = url.pathname;
+    const requireMachineId = (id) => {
+      if (!id || typeof id !== 'string') {
+        throw new BrowserError('invalid_request', 'machine_id required');
+      }
+      const machine = getMachine(db, id);
+      if (!machine) throw new BrowserError('machine_not_found', `unknown machine: ${id}`);
+      return id;
+    };
+    const relay = async (machineId, msg) => {
+      const result = await browser.request(machineId, msg);
+      return sendJson(res, 200, { ...result, machine_id: machineId });
+    };
+    const optionalString = (body, key, msg) => {
+      if (body[key] === undefined || body[key] === null) return;
+      if (typeof body[key] !== 'string') {
+        throw new BrowserError('invalid_request', `${key} must be a string`);
+      }
+      if (body[key] !== '') msg[key] = body[key];
+    };
+
+    if (pathname === '/api/browser/detect' && method === 'GET') {
+      const machineId = requireMachineId(url.searchParams.get('machine_id'));
+      return relay(machineId, { type: 'browser_detect' });
+    }
+
+    if (pathname === '/api/browser/status' && method === 'GET') {
+      const machineId = requireMachineId(url.searchParams.get('machine_id'));
+      if (!browser.isOnline(machineId)) return sendJson(res, 200, browser.statusFor(machineId));
+      try {
+        const msg = await browser.request(machineId, { type: 'browser_status' });
+        return sendJson(res, 200, { ...browser.statusFor(machineId), session: msg.session ?? null });
+      } catch (err) {
+        if (err instanceof BrowserError && err.code === 'machine_offline') {
+          return sendJson(res, 200, browser.statusFor(machineId));
+        }
+        throw err;
+      }
+    }
+
+    if (pathname === '/api/browser/launch' && method === 'POST') {
+      const body = await readJsonBody(req);
+      const machineId = requireMachineId(body.machine_id);
+      if (typeof body.browser_id !== 'string' || !body.browser_id.trim()) {
+        throw new BrowserError('invalid_request', 'browser_id required');
+      }
+      if (
+        body.profile_id !== undefined &&
+        body.profile_id !== null &&
+        typeof body.profile_id !== 'string'
+      ) {
+        throw new BrowserError('invalid_request', 'profile_id must be a string');
+      }
+      if (
+        body.headless !== undefined &&
+        body.headless !== null &&
+        typeof body.headless !== 'boolean'
+      ) {
+        throw new BrowserError('invalid_request', 'headless must be a boolean');
+      }
+      for (const key of ['window_width', 'window_height']) {
+        if (
+          body[key] !== undefined &&
+          body[key] !== null &&
+          (!Number.isSafeInteger(body[key]) || body[key] <= 0)
+        ) {
+          throw new BrowserError('invalid_request', `${key} must be a positive integer`);
+        }
+      }
+      const msg = {
+        type: 'browser_launch',
+        browser_id: body.browser_id.trim(),
+        allow_fallback: body.allow_fallback === true,
+      };
+      if (body.profile_id) msg.profile_id = body.profile_id;
+      if (body.headless !== undefined && body.headless !== null) msg.headless = body.headless;
+      if (body.window_width) msg.window_width = body.window_width;
+      if (body.window_height) msg.window_height = body.window_height;
+      return relay(machineId, msg);
+    }
+
+    if (pathname === '/api/browser/attach' && method === 'POST') {
+      const body = await readJsonBody(req);
+      const machineId = requireMachineId(body.machine_id);
+      const msg = { type: 'browser_attach' };
+      if (body.port !== undefined && body.port !== null) {
+        if (!Number.isSafeInteger(body.port) || body.port < 1 || body.port > 65535) {
+          throw new BrowserError('invalid_request', 'port must be an integer in 1..65535');
+        }
+        msg.port = body.port;
+      }
+      optionalString(body, 'ws_url', msg);
+      optionalString(body, 'browser_id', msg);
+      optionalString(body, 'profile_id', msg);
+      return relay(machineId, msg);
+    }
+
+    if (pathname === '/api/browser/relaunch' && method === 'POST') {
+      const body = await readJsonBody(req);
+      const machineId = requireMachineId(body.machine_id);
+      return relay(machineId, { type: 'browser_relaunch' });
+    }
+
+    if (pathname === '/api/browser/close' && method === 'POST') {
+      const body = await readJsonBody(req);
+      const machineId = requireMachineId(body.machine_id);
+      return relay(machineId, { type: 'browser_close' });
+    }
+
+    if (pathname === '/api/browser/tabs' && method === 'POST') {
+      const body = await readJsonBody(req);
+      const machineId = requireMachineId(body.machine_id);
+      const action = typeof body.action === 'string' ? body.action.trim().toLowerCase() : '';
+      if (!['list', 'switch', 'open', 'close'].includes(action)) {
+        throw new BrowserError('invalid_request', 'action must be list, switch, open or close');
+      }
+      if ((action === 'switch' || action === 'close') && (typeof body.tab_id !== 'string' || !body.tab_id)) {
+        throw new BrowserError('invalid_request', 'tab_id required');
+      }
+      if (body.url !== undefined && body.url !== null && typeof body.url !== 'string') {
+        throw new BrowserError('invalid_request', 'url must be a string');
+      }
+      if (body.tab_id !== undefined && body.tab_id !== null && typeof body.tab_id !== 'string') {
+        throw new BrowserError('invalid_request', 'tab_id must be a string');
+      }
+      const msg = { type: 'browser_tabs', action };
+      if (body.tab_id) msg.tab_id = body.tab_id;
+      if (body.url) msg.url = body.url;
+      return relay(machineId, msg);
+    }
+
+    if (pathname === '/api/browser/navigate' && method === 'POST') {
+      const body = await readJsonBody(req);
+      const machineId = requireMachineId(body.machine_id);
+      const action = typeof body.action === 'string' ? body.action.trim().toLowerCase() : '';
+      if (!['goto', 'navigate', 'back', 'forward', 'reload'].includes(action)) {
+        throw new BrowserError('invalid_request', 'action must be goto, back, forward or reload');
+      }
+      if ((action === 'goto' || action === 'navigate') && (typeof body.url !== 'string' || !body.url.trim())) {
+        throw new BrowserError('invalid_request', 'url required for goto');
+      }
+      if (body.tab_id !== undefined && body.tab_id !== null && typeof body.tab_id !== 'string') {
+        throw new BrowserError('invalid_request', 'tab_id must be a string');
+      }
+      const msg = { type: 'browser_navigate', action };
+      if (body.tab_id) msg.tab_id = body.tab_id;
+      if (body.url) msg.url = body.url;
+      return relay(machineId, msg);
+    }
+
+    if (pathname === '/api/browser/input' && method === 'POST') {
+      const body = await readJsonBody(req);
+      const machineId = requireMachineId(body.machine_id);
+      if (
+        !body.event ||
+        typeof body.event !== 'object' ||
+        Array.isArray(body.event) ||
+        typeof body.event.kind !== 'string'
+      ) {
+        throw new BrowserError('invalid_request', 'event object with kind required');
+      }
+      if (body.tab_id !== undefined && body.tab_id !== null && typeof body.tab_id !== 'string') {
+        throw new BrowserError('invalid_request', 'tab_id must be a string');
+      }
+      const msg = { type: 'browser_input', event: body.event };
+      if (body.tab_id) msg.tab_id = body.tab_id;
+      return relay(machineId, msg);
+    }
+
+    if (pathname === '/api/browser/quality' && method === 'POST') {
+      const body = await readJsonBody(req);
+      const machineId = requireMachineId(body.machine_id);
+      const mode = typeof body.mode === 'string' ? body.mode.trim().toLowerCase() : '';
+      if (!BROWSER_QUALITY_MODES.includes(mode)) {
+        throw new BrowserError('invalid_request', 'mode must be smooth, balanced, sharp or auto');
+      }
+      const msg = { type: 'browser_quality', mode };
+      if (body.preset !== undefined && body.preset !== null) {
+        const preset = typeof body.preset === 'string' ? body.preset.trim().toLowerCase() : '';
+        if (!['smooth', 'balanced', 'sharp'].includes(preset)) {
+          throw new BrowserError('invalid_request', 'preset must be smooth, balanced or sharp');
+        }
+        msg.preset = preset;
+      }
+      return relay(machineId, msg);
+    }
+
+    if (pathname === '/api/browser/screencast' && method === 'POST') {
+      const body = await readJsonBody(req);
+      const machineId = requireMachineId(body.machine_id);
+      if (typeof body.enabled !== 'boolean') {
+        throw new BrowserError('invalid_request', 'enabled must be a boolean');
+      }
+      return relay(machineId, { type: 'browser_screencast', enabled: body.enabled });
+    }
+
+    return sendJson(res, 404, { error: 'not_found' });
+  }
+
   async function handleRequest(req, res) {
     const url = new URL(req.url, 'http://localhost');
     const pathname = url.pathname;
@@ -904,6 +1151,22 @@ export function createPanel({
       return sendHtml(res, 200, tokenPage(user, created.token, created.expiresAt));
     }
 
+    if (pathname.startsWith('/api/browser')) {
+      const { user } = sessionFromReq(req);
+      if (!user) return sendJson(res, 401, { error: 'unauthorized' });
+      try {
+        return await handleBrowserRequest(req, res, url, method);
+      } catch (err) {
+        if (res.headersSent) {
+          console.error('browser request error after headers:', err);
+          if (!res.writableEnded) res.end();
+          return;
+        }
+        if (!(err instanceof BrowserError)) console.error('browser request error:', err);
+        return sendBrowserError(res, err);
+      }
+    }
+
     if (pathname.startsWith('/api/system')) {
       const { user } = sessionFromReq(req);
       if (!user) return sendJson(res, 401, { error: 'unauthorized' });
@@ -950,6 +1213,7 @@ export function createPanel({
       if (!revoked) return sendJson(res, 404, { error: 'not_found' });
       terminals.revokeMachine(id);
       system.revokeMachine(id);
+      browser.revokeMachine(id);
       presence.closeAll(id);
       return sendJson(res, 200, { ok: true });
     }
@@ -1050,6 +1314,24 @@ export function createPanel({
       });
       return;
     }
+    if (url.pathname === '/browser/ws') {
+      const { user } = sessionFromReq(req);
+      if (!user) {
+        socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+      const machine = getMachine(db, url.searchParams.get('machine_id'));
+      if (!machine) {
+        socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+      browserFrameWss.handleUpgrade(req, socket, head, (ws) => {
+        browserFrameWss.emit('connection', ws, machine.id);
+      });
+      return;
+    }
     if (url.pathname !== '/node/ws') {
       socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
       socket.destroy();
@@ -1075,6 +1357,7 @@ export function createPanel({
     terminals.attachNode(machineId, ws);
     files.attachNode(machineId, ws);
     system.attachNode(machineId, ws);
+    browser.attachNode(machineId, ws);
     wsSend(ws, {
       type: 'welcome',
       machine_id: machineId,
@@ -1083,6 +1366,7 @@ export function createPanel({
 
     ws.on('message', (data, isBinary) => {
       if (isBinary) {
+        if (browser.handleNodeBinary(machineId, ws, data)) return;
         if (files.handleNodeBinary(machineId, data)) return;
         terminals.handleNodeBinary(machineId, data);
         return;
@@ -1095,6 +1379,10 @@ export function createPanel({
         return;
       }
       if (!msg || typeof msg !== 'object') return;
+      if (typeof msg.type === 'string' && msg.type.startsWith('browser_')) {
+        browser.handleNodeMessage(machineId, ws, msg);
+        return;
+      }
       if (typeof msg.type === 'string' && msg.type.startsWith('file_')) {
         files.handleNodeMessage(machineId, ws, msg);
         return;
@@ -1127,6 +1415,7 @@ export function createPanel({
     });
 
     ws.on('close', () => {
+      browser.detachNode(machineId, ws);
       files.detachNode(machineId, ws);
       terminals.detachNode(machineId, ws);
       system.detachNode(machineId, ws);
@@ -1155,6 +1444,37 @@ export function createPanel({
     ws.on('error', () => {});
   });
 
+  browserFrameWss.on('connection', (ws, machineId) => {
+    browser.attachViewer(machineId, ws);
+    ws.on('message', (data, isBinary) => {
+      if (isBinary) return;
+      let msg;
+      try {
+        msg = JSON.parse(data.toString('utf8'));
+      } catch {
+        browser.sendJson(ws, {
+          type: 'browser_error',
+          code: 'invalid_request',
+          message: 'invalid JSON',
+        });
+        return;
+      }
+      if (msg && msg.type === 'browser_ping') {
+        browser.sendJson(ws, { type: 'browser_pong', ts: now() });
+        return;
+      }
+      // Control uses the authenticated /api/browser endpoints; this socket is
+      // for status pushes and binary screencast frames only.
+      browser.sendJson(ws, {
+        type: 'browser_error',
+        code: 'invalid_request',
+        message: 'use /api/browser endpoints for browser control',
+      });
+    });
+    ws.on('close', () => browser.detachViewer(ws));
+    ws.on('error', () => {});
+  });
+
   const sweepTimer = setInterval(() => {
     try {
       presence.sweep();
@@ -1179,7 +1499,8 @@ export function createPanel({
     clearInterval(sweepTimer);
     files.closeAll();
     system.closeAll();
-    for (const ws of [...wss.clients, ...browserWss.clients]) {
+    browser.closeAll();
+    for (const ws of [...wss.clients, ...browserWss.clients, ...browserFrameWss.clients]) {
       try {
         ws.terminate();
       } catch {
@@ -1193,7 +1514,7 @@ export function createPanel({
     });
   }
 
-  return { server, wss, browserWss, presence, terminals, files, system, db, listen, close, heartbeatIntervalMs };
+  return { server, wss, browserWss, browserFrameWss, presence, terminals, files, system, browser, db, listen, close, heartbeatIntervalMs };
 }
 
 async function main() {

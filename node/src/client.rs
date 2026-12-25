@@ -1,4 +1,5 @@
 use crate::backoff::Backoff;
+use crate::browser::{BrowserService, BrowserSession};
 use crate::credentials::Credentials;
 use crate::files::{self, FileConnection, FileOut};
 use crate::protocol::{
@@ -42,6 +43,9 @@ pub async fn run(creds: &Credentials, state_dir: &Path) -> Result<()> {
     // System metrics/process sampling is lazy: nothing runs unless a panel
     // subscription is active.
     let system = Arc::new(SystemService::new());
+    // Browser instances live across panel connections; only an explicit close
+    // (or node shutdown) ends a launched browser tree.
+    let browser = Arc::new(BrowserService::new(Some(state_dir.to_path_buf())));
     let mut backoff = Backoff::new(BACKOFF_BASE_MS, BACKOFF_MAX_MS);
     let shutdown = tokio::signal::ctrl_c();
     tokio::pin!(shutdown);
@@ -52,7 +56,7 @@ pub async fn run(creds: &Credentials, state_dir: &Path) -> Result<()> {
                 eprintln!("node shutting down");
                 break;
             }
-            res = connect_and_serve(creds, &mut backoff, &terminals, &system, state_dir) => res,
+            res = connect_and_serve(creds, &mut backoff, &terminals, &system, &browser, state_dir) => res,
         };
         if let Err(err) = result {
             eprintln!("node connection ended: {err:#}");
@@ -69,6 +73,7 @@ pub async fn run(creds: &Credentials, state_dir: &Path) -> Result<()> {
     }
 
     terminals.close_all();
+    browser.shutdown().await;
     if let Err(err) = registry::cleanup_strays(state_dir) {
         eprintln!("warning: stray process cleanup failed: {err:#}");
     }
@@ -80,6 +85,7 @@ async fn connect_and_serve(
     backoff: &mut Backoff,
     terminals: &TerminalManager,
     system: &Arc<SystemService>,
+    browser: &Arc<BrowserService>,
     state_dir: &Path,
 ) -> Result<()> {
     let mut request = creds
@@ -171,6 +177,15 @@ async fn connect_and_serve(
         send_node_message(&ws_tx, &NodeMessage::TerminalLost { sessions: lost })?;
         terminals.clear_lost_reports();
     }
+    // Report the current browser state so a reconnecting panel knows whether a
+    // browser is still running (with its tabs) after a disconnect.
+    send_node_message(
+        &ws_tx,
+        &NodeMessage::BrowserStatusResult {
+            request_id: None,
+            session: browser.status().await,
+        },
+    )?;
 
     let event_tx = ws_tx.clone();
     let mut events_rx = terminals.subscribe_events();
@@ -201,6 +216,7 @@ async fn connect_and_serve(
 
     let mut attach_tasks: HashMap<u32, JoinHandle<()>> = HashMap::new();
     let mut system_session = SystemSession::new();
+    let mut browser_session = BrowserSession::start(browser.clone(), ws_tx.clone());
     let mut ticker = tokio::time::interval(heartbeat_interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ticker.tick().await;
@@ -236,6 +252,7 @@ async fn connect_and_serve(
                                     &mut attach_tasks,
                                     system,
                                     &mut system_session,
+                                    &browser_session,
                                 );
                             }
                             Err(err) => eprintln!("ignoring unrecognised panel message: {err}"),
@@ -265,6 +282,7 @@ async fn connect_and_serve(
 
     events_task.abort();
     system_session.stop();
+    browser_session.stop().await;
     for (_, task) in attach_tasks {
         task.abort();
     }
@@ -325,6 +343,7 @@ fn handle_panel_message(
     attach_tasks: &mut HashMap<u32, JoinHandle<()>>,
     system: &Arc<SystemService>,
     system_session: &mut SystemSession,
+    browser_session: &BrowserSession,
 ) {
     if files::is_file_message(&msg) {
         for out in files::handle_file_message(msg, file_conn) {
@@ -339,6 +358,11 @@ fn handle_panel_message(
         }
         return;
     }
+    // Browser commands go to the per-connection actor; input has a priority
+    // channel and frames never enter this queue.
+    let Some(msg) = browser_session.route(msg) else {
+        return;
+    };
     match msg {
         PanelMessage::Welcome { machine_id, .. } => {
             eprintln!("panel welcomed machine {machine_id}");

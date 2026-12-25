@@ -1,4 +1,5 @@
 pub mod backoff;
+pub mod browser;
 pub mod client;
 pub mod credentials;
 pub mod enrol;

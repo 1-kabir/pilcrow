@@ -939,10 +939,13 @@ mod tests {
     fn linux_metrics_match_os_tools_within_5_percent() {
         let mut sampler = SystemSampler::new();
         std::thread::sleep(CPU_WARMUP);
+        // Align the sampler's CPU baseline with the /proc/stat window start and
+        // use a 1s window so the two measurements differ only by read skew.
+        let _ = sampler.sample();
         let (t0_idle, t0_total) = proc_stat_times();
         let meminfo_before = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
         let (net_rx_before, net_tx_before) = proc_net_totals();
-        std::thread::sleep(Duration::from_millis(500));
+        std::thread::sleep(Duration::from_millis(1000));
         let metrics = sampler.sample();
         let (t1_idle, t1_total) = proc_stat_times();
         let (net_rx_after, net_tx_after) = proc_net_totals();
