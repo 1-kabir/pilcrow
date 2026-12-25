@@ -576,6 +576,14 @@ pub enum NodeMessage {
         request_id: Option<String>,
         enabled: bool,
     },
+    /// One JPEG screenshot of a tab from CDP `Page.captureScreenshot`.
+    BrowserScreenshotResult {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        tab_id: String,
+        format: String,
+        data_b64: String,
+    },
     /// Push: the browser exited or its CDP connection was lost unexpectedly.
     BrowserCrashed {
         reason: String,
@@ -913,6 +921,12 @@ pub enum PanelMessage {
         #[serde(default)]
         request_id: Option<String>,
         enabled: bool,
+    },
+    BrowserScreenshot {
+        #[serde(default)]
+        request_id: Option<String>,
+        #[serde(default)]
+        tab_id: Option<String>,
     },
     FileList {
         #[serde(default)]
@@ -1350,6 +1364,27 @@ mod tests {
         let json = serde_json::to_string(&crashed).unwrap();
         assert!(json.contains(r#""type":"browser_crashed""#));
         assert_eq!(serde_json::from_str::<NodeMessage>(&json).unwrap(), crashed);
+
+        // Screenshot request/reply for MCP browser_screenshot.
+        let shot_req: PanelMessage =
+            serde_json::from_str(r#"{"type":"browser_screenshot","request_id":"sc1","tab_id":"t1"}"#)
+                .unwrap();
+        assert_eq!(
+            shot_req,
+            PanelMessage::BrowserScreenshot {
+                request_id: Some("sc1".into()),
+                tab_id: Some("t1".into()),
+            }
+        );
+        let shot = NodeMessage::BrowserScreenshotResult {
+            request_id: Some("sc1".into()),
+            tab_id: "t1".into(),
+            format: "jpeg".into(),
+            data_b64: "ZmFrZQ==".into(),
+        };
+        let json = serde_json::to_string(&shot).unwrap();
+        assert!(json.contains(r#""type":"browser_screenshot_result""#));
+        assert_eq!(serde_json::from_str::<NodeMessage>(&json).unwrap(), shot);
 
         let frame = BrowserFrame {
             seq: 7,

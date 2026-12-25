@@ -29,6 +29,15 @@ export function decodeBinaryFrame(data) {
   };
 }
 
+export class TerminalRequestError extends Error {
+  constructor(code, message, extra = {}) {
+    super(message || code);
+    this.name = 'TerminalRequestError';
+    this.code = code;
+    this.extra = extra;
+  }
+}
+
 const FORWARDED_BROWSER_TYPES = new Set([
   'terminal_create',
   'terminal_attach',
@@ -53,6 +62,191 @@ export class TerminalHub {
     // browser ws -> { machineId, attached: Set<sessionId>, pending: Map<attachId, sessionId> }
     this.browsers = new Map();
     this.attachCounter = 0;
+    // Panel-initiated request/reply used by the MCP work-session tools.
+    this.pending = new Map();
+    this.scrollbackWaiters = new Map();
+    this.closeWaiters = new Map();
+    this.requestCounter = 0;
+  }
+
+  // ---- panel-initiated requests (MCP work sessions) ----------------------
+
+  nextRequestId() {
+    this.requestCounter += 1;
+    return `tr_${this.requestCounter}`;
+  }
+
+  requestNode(machineId, msg, { timeoutMs = 10_000 } = {}) {
+    if (!this.isOnline(machineId)) {
+      return Promise.reject(
+        new TerminalRequestError('machine_offline', `machine ${machineId} is offline`)
+      );
+    }
+    const request_id = msg.request_id ?? this.nextRequestId();
+    const payload = { ...msg, request_id };
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (!this.pending.has(request_id)) return;
+        this.pending.delete(request_id);
+        reject(new TerminalRequestError('timeout', `node did not answer ${msg.type}`));
+      }, timeoutMs);
+      timer.unref?.();
+      this.pending.set(request_id, { machineId, resolve, reject, timer });
+      if (!this.sendToNode(machineId, payload)) {
+        clearTimeout(timer);
+        this.pending.delete(request_id);
+        reject(new TerminalRequestError('machine_offline', `machine ${machineId} is offline`));
+      }
+    });
+  }
+
+  async createTerminal(machineId, { name, shell, cols = 80, rows = 24, timeoutMs } = {}) {
+    const msg = { type: 'terminal_create', cols, rows };
+    if (name) msg.name = String(name);
+    if (shell) msg.shell = String(shell);
+    const reply = await this.requestNode(machineId, msg, { timeoutMs });
+    return reply.session;
+  }
+
+  async renameTerminal(machineId, sessionId, name, { timeoutMs } = {}) {
+    const reply = await this.requestNode(machineId, {
+      type: 'terminal_rename',
+      session_id: sessionId,
+      name: String(name),
+    }, { timeoutMs });
+    return { session_id: sessionId, name: reply.name };
+  }
+
+  resizeTerminal(machineId, sessionId, cols, rows) {
+    if (!this.isOnline(machineId)) {
+      throw new TerminalRequestError('machine_offline', `machine ${machineId} is offline`);
+    }
+    if (!this.sendToNode(machineId, { type: 'terminal_resize', session_id: sessionId, cols, rows })) {
+      throw new TerminalRequestError('machine_offline', `machine ${machineId} is offline`);
+    }
+    return { ok: true, session_id: sessionId, cols, rows };
+  }
+
+  sendKey(machineId, sessionId, key) {
+    if (!this.isOnline(machineId)) {
+      throw new TerminalRequestError('machine_offline', `machine ${machineId} is offline`);
+    }
+    if (!this.sendToNode(machineId, { type: 'terminal_key', session_id: sessionId, key })) {
+      throw new TerminalRequestError('machine_offline', `machine ${machineId} is offline`);
+    }
+    return { ok: true, session_id: sessionId, key };
+  }
+
+  sendInput(machineId, sessionId, text) {
+    if (!this.isOnline(machineId)) {
+      throw new TerminalRequestError('machine_offline', `machine ${machineId} is offline`);
+    }
+    const body = Buffer.from(String(text), 'utf8');
+    const frame = encodeBinaryFrame(FRAME_INPUT, sessionId, body);
+    if (!this.sendBinaryToNode(machineId, frame)) {
+      throw new TerminalRequestError('machine_offline', `machine ${machineId} is offline`);
+    }
+    return { ok: true, session_id: sessionId, bytes: body.length };
+  }
+
+  readTerminal(machineId, sessionId, { timeoutMs = 10_000 } = {}) {
+    if (!this.isOnline(machineId)) {
+      return Promise.reject(
+        new TerminalRequestError('machine_offline', `machine ${machineId} is offline`)
+      );
+    }
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.removeWaiter(this.scrollbackWaiters, sessionId, waiter);
+        reject(new TerminalRequestError('timeout', 'node did not return scrollback'));
+      }, timeoutMs);
+      timer.unref?.();
+      const waiter = { machineId, resolve, reject, timer };
+      const list = this.scrollbackWaiters.get(sessionId) || [];
+      list.push(waiter);
+      this.scrollbackWaiters.set(sessionId, list);
+      if (!this.sendToNode(machineId, { type: 'terminal_scrollback', session_id: sessionId })) {
+        clearTimeout(timer);
+        this.removeWaiter(this.scrollbackWaiters, sessionId, waiter);
+        reject(new TerminalRequestError('machine_offline', `machine ${machineId} is offline`));
+      }
+    });
+  }
+
+  closeTerminal(machineId, sessionId, { timeoutMs = 10_000 } = {}) {
+    if (!this.isOnline(machineId)) {
+      return Promise.reject(
+        new TerminalRequestError('machine_offline', `machine ${machineId} is offline`)
+      );
+    }
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.removeWaiter(this.closeWaiters, sessionId, waiter);
+        reject(new TerminalRequestError('close_not_verified', 'node did not confirm terminal close'));
+      }, timeoutMs);
+      timer.unref?.();
+      const waiter = { machineId, resolve, reject, timer };
+      const list = this.closeWaiters.get(sessionId) || [];
+      list.push(waiter);
+      this.closeWaiters.set(sessionId, list);
+      if (!this.sendToNode(machineId, { type: 'terminal_close', session_id: sessionId })) {
+        clearTimeout(timer);
+        this.removeWaiter(this.closeWaiters, sessionId, waiter);
+        reject(new TerminalRequestError('machine_offline', `machine ${machineId} is offline`));
+      }
+    });
+  }
+
+  removeWaiter(map, key, waiter) {
+    const list = map.get(key);
+    if (!list) return;
+    const idx = list.indexOf(waiter);
+    if (idx !== -1) list.splice(idx, 1);
+    if (list.length === 0) map.delete(key);
+  }
+
+  resolveWaiters(map, key, value) {
+    const list = map.get(key);
+    if (!list) return;
+    map.delete(key);
+    for (const waiter of list) {
+      clearTimeout(waiter.timer);
+      waiter.resolve(value);
+    }
+  }
+
+  rejectWaiters(map, key, err) {
+    const list = map.get(key);
+    if (!list) return;
+    map.delete(key);
+    for (const waiter of list) {
+      clearTimeout(waiter.timer);
+      waiter.reject(err);
+    }
+  }
+
+  rejectNodeWaiters(machineId, err) {
+    for (const [id, p] of [...this.pending]) {
+      if (p.machineId !== machineId) continue;
+      clearTimeout(p.timer);
+      this.pending.delete(id);
+      p.reject(err);
+    }
+    for (const map of [this.scrollbackWaiters, this.closeWaiters]) {
+      for (const [key, list] of [...map]) {
+        const keep = [];
+        for (const waiter of list) {
+          if (waiter.machineId !== machineId) {
+            keep.push(waiter);
+            continue;
+          }
+          clearTimeout(waiter.timer);
+          waiter.reject(err);
+        }
+        if (keep.length === 0) map.delete(key);
+        else map.set(key, keep);
+      }
+    }
   }
 
   // ---- cache -------------------------------------------------------------
@@ -133,6 +327,10 @@ export class TerminalHub {
   detachNode(machineId, ws) {
     if (this.nodeSockets.get(machineId) !== ws) return;
     this.nodeSockets.delete(machineId);
+    this.rejectNodeWaiters(
+      machineId,
+      new TerminalRequestError('machine_offline', `machine ${machineId} is offline`)
+    );
     for (const [bws, browser] of this.browsers) {
       if (browser.machineId !== machineId) continue;
       for (const [attachId, sessionId] of browser.pending) {
@@ -179,10 +377,12 @@ export class TerminalHub {
           sessions: this.listCached(machineId),
         });
         break;
-      case 'terminal_created':
+      case 'terminal_created': {
         this.upsertCached(machineId, msg.session);
+        this.resolveNodeRequest(machineId, msg);
         this.broadcast(machineId, { ...msg, machine_id: machineId });
         break;
+      }
       case 'terminal_attached': {
         const target = this.findPendingBrowser(machineId, msg.attach_id, msg.session_id);
         if (target) {
@@ -212,6 +412,7 @@ export class TerminalHub {
         if (existing) {
           this.upsertCached(machineId, { ...existing, name: msg.name });
         }
+        this.resolveNodeRequest(machineId, msg);
         this.broadcast(machineId, { ...msg, machine_id: machineId });
         break;
       }
@@ -242,6 +443,10 @@ export class TerminalHub {
       }
       case 'terminal_closed':
         this.deleteCached(machineId, msg.session_id);
+        this.resolveWaiters(this.closeWaiters, msg.session_id, {
+          session_id: msg.session_id,
+          machine_id: machineId,
+        });
         for (const [bws, browser] of this.browsers) {
           if (browser.machineId !== machineId) continue;
           browser.attached.delete(msg.session_id);
@@ -251,7 +456,33 @@ export class TerminalHub {
           this.sendJson(bws, { ...msg, machine_id: machineId });
         }
         break;
+      case 'terminal_list_result':
+        this.resolveNodeRequest(machineId, msg);
+        this.broadcast(machineId, { ...msg, machine_id: machineId });
+        break;
       case 'terminal_error': {
+        if (msg.request_id && this.pending.has(msg.request_id)) {
+          const p = this.pending.get(msg.request_id);
+          if (p.machineId === machineId) {
+            clearTimeout(p.timer);
+            this.pending.delete(msg.request_id);
+            p.reject(
+              new TerminalRequestError(msg.error || 'terminal_error', `terminal error: ${msg.error || 'unknown'}`, {
+                session_id: msg.session_id ?? null,
+              })
+            );
+            break;
+          }
+        }
+        if (typeof msg.session_id === 'number') {
+          const err = new TerminalRequestError(
+            msg.error || 'terminal_error',
+            `terminal error: ${msg.error || 'unknown'}`,
+            { session_id: msg.session_id }
+          );
+          this.rejectWaiters(this.scrollbackWaiters, msg.session_id, err);
+          this.rejectWaiters(this.closeWaiters, msg.session_id, err);
+        }
         if (msg.attach_id) {
           const target = this.findPendingBrowser(machineId, msg.attach_id, msg.session_id);
           if (target) {
@@ -263,18 +494,27 @@ export class TerminalHub {
         this.broadcast(machineId, { ...msg, machine_id: machineId });
         break;
       }
-      case 'terminal_list_result':
-        this.broadcast(machineId, { ...msg, machine_id: machineId });
-        break;
       default:
         break;
     }
+  }
+
+  resolveNodeRequest(machineId, msg) {
+    if (!msg.request_id) return;
+    const p = this.pending.get(msg.request_id);
+    if (!p || p.machineId !== machineId) return;
+    clearTimeout(p.timer);
+    this.pending.delete(msg.request_id);
+    p.resolve(msg);
   }
 
   handleNodeBinary(machineId, data) {
     const frame = decodeBinaryFrame(data);
     if (!frame) return;
     const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
+    if (frame.kind === FRAME_SCROLLBACK) {
+      this.resolveWaiters(this.scrollbackWaiters, frame.sessionId, frame.payload);
+    }
     if (frame.kind === FRAME_OUTPUT) {
       for (const [bws, browser] of this.browsers) {
         if (browser.machineId === machineId && browser.attached.has(frame.sessionId)) {
@@ -423,6 +663,10 @@ export class TerminalHub {
   revokeMachine(machineId) {
     this.db.prepare('DELETE FROM terminals WHERE machine_id = ?').run(machineId);
     this.nodeSockets.delete(machineId);
+    this.rejectNodeWaiters(
+      machineId,
+      new TerminalRequestError('machine_offline', `machine ${machineId} was revoked`)
+    );
     this.broadcast(machineId, {
       type: 'terminal_error',
       machine_id: machineId,

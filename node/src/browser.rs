@@ -1565,6 +1565,13 @@ pub struct TabsOutcome {
 }
 
 #[derive(Debug, Clone)]
+pub struct ScreenshotOutcome {
+    pub tab_id: String,
+    pub format: String,
+    pub data_b64: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct NavigateOutcome {
     pub tab_id: String,
     pub action: String,
@@ -3076,6 +3083,50 @@ impl BrowserService {
         Ok(())
     }
 
+    /// One JPEG screenshot of a tab through CDP `Page.captureScreenshot`.
+    pub async fn screenshot(
+        &self,
+        tab_id: Option<String>,
+    ) -> Result<ScreenshotOutcome, BrowserError> {
+        let mut st = self.shared.state.lock().await;
+        let Phase::Running(r) = &mut st.phase else {
+            return Err(BrowserError::new("not_running", "no browser is running"));
+        };
+        refresh_tabs(r).await?;
+        let target_tab = tab_id
+            .or_else(|| r.active_tab_id.clone())
+            .or_else(|| r.tabs.first().map(|t| t.tab_id.clone()))
+            .ok_or_else(|| BrowserError::new("no_tabs", "browser has no page tabs"))?;
+        if !r.tabs.iter().any(|t| t.tab_id == target_tab) {
+            return Err(BrowserError::new(
+                "tab_not_found",
+                format!("unknown tab: {target_tab}"),
+            ));
+        }
+        let session = ensure_session(r, &target_tab).await?;
+        let value = r
+            .cdp
+            .call(
+                "Page.captureScreenshot",
+                json!({ "format": "jpeg", "quality": 80 }),
+                Some(&session),
+            )
+            .await?;
+        let data = value
+            .get("data")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                BrowserError::new("cdp_error", "Page.captureScreenshot returned no image data")
+            })?
+            .to_string();
+        Ok(ScreenshotOutcome {
+            tab_id: target_tab,
+            format: "jpeg".to_string(),
+            data_b64: data,
+        })
+    }
+
     pub async fn set_quality(
         &self,
         mode: &str,
@@ -3511,7 +3562,8 @@ fn browser_request_id(msg: &PanelMessage) -> Option<String> {
         | PanelMessage::BrowserNavigate { request_id, .. }
         | PanelMessage::BrowserInput { request_id, .. }
         | PanelMessage::BrowserQuality { request_id, .. }
-        | PanelMessage::BrowserScreencast { request_id, .. } => request_id.clone(),
+        | PanelMessage::BrowserScreencast { request_id, .. }
+        | PanelMessage::BrowserScreenshot { request_id, .. } => request_id.clone(),
         _ => None,
     }
 }
@@ -3637,6 +3689,7 @@ impl BrowserSession {
                 | PanelMessage::BrowserNavigate { .. }
                 | PanelMessage::BrowserQuality { .. }
                 | PanelMessage::BrowserScreencast { .. }
+                | PanelMessage::BrowserScreenshot { .. }
         );
         if !is_input && !is_cmd {
             return Some(msg);
@@ -3815,6 +3868,15 @@ async fn handle_browser_panel_message(
                 })
             }
         }
+        PanelMessage::BrowserScreenshot { request_id, tab_id } => service
+            .screenshot(tab_id)
+            .await
+            .map(|outcome| NodeMessage::BrowserScreenshotResult {
+                request_id,
+                tab_id: outcome.tab_id,
+                format: outcome.format,
+                data_b64: outcome.data_b64,
+            }),
         _ => Ok(NodeMessage::BrowserError {
             request_id,
             code: "invalid_request".to_string(),
@@ -4734,6 +4796,9 @@ mod tests {
                     Ok(json!({}))
                 }
                 "Page.reload" | "Page.bringToFront" => Ok(json!({})),
+                "Page.captureScreenshot" => Ok(json!({
+                    "data": "ZmFrZS1qcGVnLWJ5dGVz"
+                })),
                 "Input.dispatchMouseEvent"
                 | "Input.dispatchTouchEvent"
                 | "Input.insertText"
@@ -5179,6 +5244,18 @@ mod tests {
             .commands("Input.dispatchTouchEvent")
             .iter()
             .any(|c| c["params"]["type"] == "touchStart"));
+        // Screenshot: CDP Page.captureScreenshot on the active tab session.
+        let shot = service.screenshot(None).await.unwrap();
+        assert_eq!(shot.tab_id, "tab-1");
+        assert_eq!(shot.format, "jpeg");
+        assert_eq!(shot.data_b64, "ZmFrZS1qcGVnLWJ5dGVz");
+        assert!(fake.commands("Page.captureScreenshot").iter().any(|c| {
+            c["params"]["format"] == "jpeg" && c["sessionId"] == "sess-tab-1"
+        }));
+        assert_eq!(
+            service.screenshot(Some("tab-404".into())).await.unwrap_err().code,
+            "tab_not_found"
+        );
         let bad_input = service
             .input(
                 None,

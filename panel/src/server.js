@@ -25,6 +25,19 @@ import { TerminalHub } from './terminals.js';
 import { SystemHub, SystemError } from './system.js';
 import { BrowserHub, BrowserError, BROWSER_QUALITY_MODES } from './browser.js';
 import {
+  createAgentToken,
+  listAgentTokens,
+  revokeAgentToken,
+  validateAgentToken,
+} from './agent-tokens.js';
+import {
+  WorkSessionHub,
+  WorkSessionError,
+  AUDIT_MAX_ROWS,
+  ARCHIVED_RETENTION_DAYS,
+} from './work-sessions.js';
+import { createMcpServer, MCP_TOOL_SCHEMA_VERSION } from './mcp.js';
+import {
   FileHub,
   FileError,
   FILE_CHUNK_SIZE,
@@ -371,6 +384,8 @@ export function createPanel({
       ? { requestTimeoutMs: browserRequestTimeoutMs }
       : {}),
   });
+  const workSessions = new WorkSessionHub({ db, terminals, browser, now });
+  const mcp = createMcpServer({ db, workSessions, terminals, browser, files, presence, now });
   const wss = new WebSocketServer({ noServer: true });
   const browserWss = new WebSocketServer({ noServer: true });
   const browserFrameWss = new WebSocketServer({ noServer: true });
@@ -1083,6 +1098,150 @@ export function createPanel({
     return sendJson(res, 404, { error: 'not_found' });
   }
 
+  const WORK_ERROR_STATUS = {
+    not_found: 404,
+    invalid_request: 400,
+    invalid_state: 409,
+    machine_not_found: 404,
+    machine_offline: 503,
+    timeout: 504,
+    too_large: 413,
+  };
+
+  function sendWorkError(res, err) {
+    const code = err?.code || 'internal_error';
+    sendJson(res, WORK_ERROR_STATUS[code] || 500, {
+      error: code,
+      code,
+      message: err?.message ?? 'work session error',
+    });
+  }
+
+  /** MCP Streamable HTTP endpoint (JSON-RPC 2.0, stateless) for agent tokens. */
+  async function handleMcpHttp(req, res) {
+    const authHeader = String(req.headers.authorization || '');
+    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const agent = validateAgentToken(db, token);
+    if (!agent) {
+      return sendJson(res, 401, { error: 'unauthorized', message: 'valid agent token required' });
+    }
+    if (req.method !== 'POST') {
+      return sendJson(res, 405, { error: 'method_not_allowed', message: 'POST JSON-RPC to /mcp' });
+    }
+    let raw;
+    try {
+      raw = await readRawBody(req, 4 * 1024 * 1024);
+    } catch (err) {
+      return sendJson(res, 413, { error: 'too_large', message: err.message });
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(raw.toString('utf8'));
+    } catch {
+      return sendJson(res, 200, {
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32700, message: 'Parse error' },
+      });
+    }
+    if (Array.isArray(parsed)) {
+      const out = [];
+      for (const item of parsed) {
+        const reply = await mcp.handleRpc(agent, item);
+        if (reply !== undefined) out.push(reply);
+      }
+      if (out.length === 0) {
+        res.writeHead(202);
+        res.end();
+        return;
+      }
+      return sendJson(res, 200, out);
+    }
+    const reply = await mcp.handleRpc(agent, parsed);
+    if (reply === undefined) {
+      res.writeHead(202);
+      res.end();
+      return;
+    }
+    return sendJson(res, 200, reply);
+  }
+
+  /** Panel API for agent tokens, work sessions, main-session attach and audit. */
+  async function handleWorkRequest(req, res, url, method) {
+    const p = url.pathname;
+    if (p === '/api/agent-tokens' && method === 'GET') {
+      return sendJson(res, 200, { agent_tokens: listAgentTokens(db) });
+    }
+    if (p === '/api/agent-tokens' && method === 'POST') {
+      const body = await readJsonBody(req);
+      let created;
+      try {
+        created = createAgentToken(db, { agentName: body.agent_name, now: now() });
+      } catch (err) {
+        throw new WorkSessionError(err.code || 'invalid_request', err.message);
+      }
+      return sendJson(res, 201, created);
+    }
+    if (p.startsWith('/api/agent-tokens/') && method === 'DELETE') {
+      const id = decodeURIComponent(p.slice('/api/agent-tokens/'.length));
+      const revoked = revokeAgentToken(db, id, { now: now() });
+      if (!revoked) return sendJson(res, 404, { error: 'not_found' });
+      workSessions.detachTokenAttaches(id, 'token_revoked');
+      return sendJson(res, 200, { ok: true, id, revoked: true });
+    }
+    if (p === '/api/work-sessions' && method === 'GET') {
+      const status = url.searchParams.get('status') || 'all';
+      return sendJson(res, 200, {
+        work_sessions: workSessions.listSessions({ status }),
+        archived_retention_days: ARCHIVED_RETENTION_DAYS,
+        ui_built: false,
+      });
+    }
+    if (p.startsWith('/api/work-sessions/')) {
+      const rest = p.slice('/api/work-sessions/'.length).split('/');
+      const id = decodeURIComponent(rest[0] || '');
+      if (rest.length === 1 && method === 'GET') {
+        const view = workSessions.getView(id);
+        if (!view) return sendJson(res, 404, { error: 'not_found' });
+        return sendJson(res, 200, view);
+      }
+      if (rest.length === 2 && rest[1] === 'archive' && method === 'POST') {
+        const result = await workSessions.archiveSession(id, 'manual');
+        if (!result) return sendJson(res, 404, { error: 'not_found' });
+        return sendJson(res, 200, {
+          ...result,
+          cleanup_verified: result.cleanup.every((c) => c.closed && c.verified),
+        });
+      }
+    }
+    if (p === '/api/main-session/state' && method === 'GET') {
+      return sendJson(res, 200, workSessions.mainSessionState());
+    }
+    if (p === '/api/main-session/attach-requests' && method === 'GET') {
+      const status = url.searchParams.get('status') || null;
+      return sendJson(res, 200, { requests: workSessions.listAttachRequests({ status }) });
+    }
+    if (p.startsWith('/api/main-session/attach-requests/') && method === 'POST') {
+      const rest = p.slice('/api/main-session/attach-requests/'.length).split('/');
+      const id = decodeURIComponent(rest[0] || '');
+      const action = rest[1];
+      if (action === 'approve') return sendJson(res, 200, workSessions.approveAttach(id));
+      if (action === 'deny') return sendJson(res, 200, workSessions.denyAttach(id));
+      if (action === 'detach') {
+        return sendJson(res, 200, workSessions.detachAttach(id, 'user_detach'));
+      }
+    }
+    if (p === '/api/audit' && method === 'GET') {
+      const limitRaw = url.searchParams.get('limit');
+      const limit = limitRaw ? Number(limitRaw) : 100;
+      return sendJson(res, 200, {
+        entries: workSessions.listAudit({ limit }),
+        max_rows: AUDIT_MAX_ROWS,
+      });
+    }
+    return sendJson(res, 404, { error: 'not_found' });
+  }
+
   async function handleRequest(req, res) {
     const url = new URL(req.url, 'http://localhost');
     const pathname = url.pathname;
@@ -1149,6 +1308,33 @@ export function createPanel({
         now: now(),
       });
       return sendHtml(res, 200, tokenPage(user, created.token, created.expiresAt));
+    }
+
+    if (pathname === '/mcp') {
+      return handleMcpHttp(req, res);
+    }
+
+    if (
+      pathname.startsWith('/api/agent-tokens') ||
+      pathname.startsWith('/api/work-sessions') ||
+      pathname.startsWith('/api/main-session') ||
+      pathname === '/api/audit'
+    ) {
+      const { user } = sessionFromReq(req);
+      if (!user) return sendJson(res, 401, { error: 'unauthorized' });
+      try {
+        return await handleWorkRequest(req, res, url, method);
+      } catch (err) {
+        if (res.headersSent) {
+          console.error('work request error after headers:', err);
+          if (!res.writableEnded) res.end();
+          return;
+        }
+        if (!(err instanceof WorkSessionError) && !(err instanceof FileError)) {
+          console.error('work request error:', err);
+        }
+        return sendWorkError(res, err);
+      }
     }
 
     if (pathname.startsWith('/api/browser')) {
@@ -1358,6 +1544,11 @@ export function createPanel({
     files.attachNode(machineId, ws);
     system.attachNode(machineId, ws);
     browser.attachNode(machineId, ws);
+    // Finish any cleanup for archived work sessions that could not reach this
+    // machine while it was offline.
+    workSessions.cleanupForMachine(machineId).catch((err) => {
+      console.error('work session cleanup on reconnect failed:', err);
+    });
     wsSend(ws, {
       type: 'welcome',
       machine_id: machineId,
@@ -1481,6 +1672,9 @@ export function createPanel({
     } catch (err) {
       console.error('sweep error:', err);
     }
+    workSessions.sweep().catch((err) => {
+      console.error('work session sweep error:', err);
+    });
   }, sweepIntervalMs);
   sweepTimer.unref();
 
@@ -1514,7 +1708,24 @@ export function createPanel({
     });
   }
 
-  return { server, wss, browserWss, browserFrameWss, presence, terminals, files, system, browser, db, listen, close, heartbeatIntervalMs };
+  return {
+    server,
+    wss,
+    browserWss,
+    browserFrameWss,
+    presence,
+    terminals,
+    files,
+    system,
+    browser,
+    workSessions,
+    mcp,
+    mcpToolSchemaVersion: MCP_TOOL_SCHEMA_VERSION,
+    db,
+    listen,
+    close,
+    heartbeatIntervalMs,
+  };
 }
 
 async function main() {
