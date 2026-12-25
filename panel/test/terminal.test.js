@@ -302,6 +302,130 @@ test('session persists across panel browser disconnect and machine offline; expl
   }
 });
 
+test('session rename, scrollback request delivery and cap error pass-through', async () => {
+  const ctx = await setup();
+  try {
+    const node = await ctx.connectNode();
+    const browser = await ctx.connectBrowser();
+
+    browser.sendJson({ type: 'terminal_create', request_id: 'r1', name: 'old', cols: 80, rows: 24 });
+    const create = await node.waitFor((e) => e.msg?.type === 'terminal_create');
+    node.sendJson({
+      type: 'terminal_created',
+      request_id: create.msg.request_id,
+      session: sessionInfo({ name: 'old' }),
+    });
+    await browser.waitFor((e) => e.msg?.type === 'terminal_created');
+    await attachSession(node, browser, 1, 'line one\n');
+
+    // A scrollback request from an attached browser is delivered to it.
+    browser.sendJson({ type: 'terminal_scrollback', session_id: 1 });
+    await node.waitFor((e) => e.msg?.type === 'terminal_scrollback');
+    node.sendBinary(encodeBinaryFrame(FRAME_SCROLLBACK, 1, Buffer.from('snapshot\n')));
+    const scroll = await browser.waitFor((e) => e.binary);
+    assert.equal(decodeBinaryFrame(scroll.binary).payload.toString(), 'snapshot\n');
+
+    // Rename goes browser -> node -> panel cache -> browser.
+    browser.sendJson({ type: 'terminal_rename', request_id: 'rn1', session_id: 1, name: 'new name' });
+    const rename = await node.waitFor((e) => e.msg?.type === 'terminal_rename');
+    assert.deepEqual([rename.msg.session_id, rename.msg.name], [1, 'new name']);
+    node.sendJson({
+      type: 'terminal_renamed',
+      request_id: rename.msg.request_id,
+      session_id: 1,
+      name: 'new name',
+    });
+    const renamed = await browser.waitFor((e) => e.msg?.type === 'terminal_renamed');
+    assert.equal(renamed.msg.name, 'new name');
+    browser.sendJson({ type: 'terminal_list', request_id: 'l1' });
+    const list = await browser.waitFor((e) => e.msg?.type === 'terminal_list_result');
+    assert.equal(list.msg.sessions[0].name, 'new name');
+
+    // An invalid rename is rejected by the panel without reaching the node.
+    browser.sendJson({ type: 'terminal_rename', session_id: 1, name: 42 });
+    const bad = await browser.waitFor((e) => e.msg?.type === 'terminal_error');
+    assert.equal(bad.msg.error, 'invalid_request');
+
+    // A node-side cap error reaches the browser with the request id.
+    browser.sendJson({ type: 'terminal_create', request_id: 'r2', name: 'extra', cols: 80, rows: 24 });
+    const create2 = await node.waitFor((e) => e.msg?.type === 'terminal_create');
+    node.sendJson({
+      type: 'terminal_error',
+      request_id: create2.msg.request_id,
+      error: 'too_many_sessions',
+    });
+    const capErr = await browser.waitFor(
+      (e) => e.msg?.type === 'terminal_error' && e.msg.request_id === create2.msg.request_id
+    );
+    assert.equal(capErr.msg.error, 'too_many_sessions');
+
+    browser.ws.close();
+    node.ws.close();
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
+test('node restart reports lost sessions honestly and clears stale cache rows', async () => {
+  const ctx = await setup();
+  try {
+    const node = await ctx.connectNode();
+    const browser = await ctx.connectBrowser();
+
+    browser.sendJson({ type: 'terminal_create', request_id: 'r1', name: 'build', cols: 80, rows: 24 });
+    const create = await node.waitFor((e) => e.msg?.type === 'terminal_create');
+    node.sendJson({
+      type: 'terminal_created',
+      request_id: create.msg.request_id,
+      session: sessionInfo({ name: 'build' }),
+    });
+    await browser.waitFor((e) => e.msg?.type === 'terminal_created');
+
+    // Node drops. While offline the cached session stays listed as unreachable.
+    node.ws.close();
+    await browser.waitFor((e) => e.msg?.type === 'terminal_unreachable');
+    browser.sendJson({ type: 'terminal_list', request_id: 'l1' });
+    const offline = await browser.waitFor((e) => e.msg?.type === 'terminal_list_result');
+    assert.equal(offline.msg.reachable, false);
+    assert.equal(offline.msg.sessions.length, 1);
+
+    // Node restarts with no live sessions and reports the old one as lost.
+    const node2 = await ctx.connectNode();
+    node2.sendJson({ type: 'terminal_sync', sessions: [] });
+    node2.sendJson({
+      type: 'terminal_lost',
+      sessions: [
+        {
+          session_id: 1,
+          name: 'build',
+          shell: 'login',
+          state: 'running',
+          exit_code: null,
+          reason: 'node_restart',
+        },
+      ],
+    });
+    const sync = await browser.waitFor((e) => e.msg?.type === 'terminal_sync');
+    assert.equal(sync.msg.reachable, true);
+    assert.equal(sync.msg.sessions.length, 0);
+    const lost = await browser.waitFor((e) => e.msg?.type === 'terminal_lost');
+    assert.equal(lost.msg.sessions.length, 1);
+    assert.equal(lost.msg.sessions[0].session_id, 1);
+    assert.equal(lost.msg.sessions[0].name, 'build');
+    assert.equal(lost.msg.sessions[0].reason, 'node_restart');
+
+    browser.sendJson({ type: 'terminal_list', request_id: 'l2' });
+    const list = await browser.waitFor((e) => e.msg?.type === 'terminal_list_result');
+    assert.equal(list.msg.reachable, true);
+    assert.equal(list.msg.sessions.length, 0);
+
+    browser.ws.close();
+    node2.ws.close();
+  } finally {
+    await ctx.cleanup();
+  }
+});
+
 test('terminal binary frame encoding is bounded and rejects unknown frames', () => {
   const frame = encodeBinaryFrame(FRAME_OUTPUT, 7, Buffer.from('abc'));
   assert.equal(frame.length, 5 + 3);

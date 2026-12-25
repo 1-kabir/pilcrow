@@ -3,6 +3,9 @@ use std::collections::VecDeque;
 /// Minimum scrollback kept node-side, in lines (spec: at least 10,000 lines).
 pub const MIN_SCROLLBACK_LINES: usize = 10_000;
 pub const DEFAULT_SCROLLBACK_LINES: usize = MIN_SCROLLBACK_LINES;
+/// Upper bound for a single unterminated line, so a process that never emits a
+/// newline cannot grow node memory without limit.
+pub const MAX_PENDING_BYTES: usize = 1024 * 1024;
 
 /// Line-based scrollback ring buffer. Keeps the most recent `max_lines` lines.
 /// Partial (unterminated) lines are kept in `pending` and included in snapshots.
@@ -51,6 +54,22 @@ impl Scrollback {
             self.pending.drain(..=idx);
             self.push_line(line);
         }
+        self.bound_pending();
+    }
+
+    /// Split an oversized unterminated line into bounded lines.
+    fn bound_pending(&mut self) {
+        while self.pending.len() > MAX_PENDING_BYTES {
+            let mut cut = MAX_PENDING_BYTES;
+            while cut > 0 && !self.pending.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            if cut == 0 {
+                break;
+            }
+            let line: String = self.pending.drain(..cut).collect();
+            self.push_line(line);
+        }
     }
 
     pub fn push_line(&mut self, line: String) {
@@ -74,6 +93,11 @@ impl Scrollback {
 
     pub fn snapshot(&self) -> String {
         String::from_utf8_lossy(&self.snapshot_bytes()).into_owned()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_len(&self) -> usize {
+        self.pending.len()
     }
 }
 
@@ -111,6 +135,17 @@ mod tests {
         assert_eq!(sb.snapshot(), "hello\nwor");
         sb.push_bytes(b"ld\n");
         assert_eq!(sb.snapshot(), "hello\nworld\n");
+    }
+
+    #[test]
+    fn unterminated_line_is_bounded() {
+        let mut sb = Scrollback::with_default_max();
+        let huge = vec![b'a'; MAX_PENDING_BYTES * 3 + 17];
+        sb.push_bytes(&huge);
+        assert!(sb.pending_len() <= MAX_PENDING_BYTES, "pending {}", sb.pending_len());
+        assert_eq!(sb.len(), 3);
+        // All bytes are kept, split into 3 bounded lines plus line separators.
+        assert_eq!(sb.snapshot_bytes().len(), huge.len() + 3);
     }
 
     #[test]

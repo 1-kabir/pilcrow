@@ -81,6 +81,19 @@ pub fn decode_binary_frame(data: &[u8]) -> Option<BinaryFrame> {
     })
 }
 
+/// A session that existed before a node restart and could not survive it.
+/// Reported to the panel so sessions never vanish silently.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LostSession {
+    pub session_id: u32,
+    pub name: String,
+    pub shell: String,
+    pub state: String,
+    pub exit_code: Option<i32>,
+    /// Why the session is no longer available (for example "node_restart").
+    pub reason: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TerminalInfo {
     pub session_id: u32,
@@ -108,6 +121,17 @@ pub enum NodeMessage {
     /// Sent after connect/reconnect so the panel refreshes its terminal cache.
     TerminalSync {
         sessions: Vec<TerminalInfo>,
+    },
+    /// Sessions owned before a node restart that did not survive. Sent once after
+    /// the first reconnect so lost sessions are reported honestly.
+    TerminalLost {
+        sessions: Vec<LostSession>,
+    },
+    TerminalRenamed {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        session_id: u32,
+        name: String,
     },
     TerminalCreated {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -341,6 +365,12 @@ pub enum PanelMessage {
     TerminalClose {
         session_id: u32,
     },
+    TerminalRename {
+        #[serde(default)]
+        request_id: Option<String>,
+        session_id: u32,
+        name: String,
+    },
     TerminalKey {
         session_id: u32,
         key: String,
@@ -562,6 +592,43 @@ mod tests {
             serde_json::to_string(&exited).unwrap(),
             r#"{"type":"terminal_exited","session_id":7,"exit_code":0}"#
         );
+
+        let rename: PanelMessage = serde_json::from_str(
+            r#"{"type":"terminal_rename","request_id":"r2","session_id":7,"name":"build"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            rename,
+            PanelMessage::TerminalRename {
+                request_id: Some("r2".into()),
+                session_id: 7,
+                name: "build".into(),
+            }
+        );
+        let renamed = NodeMessage::TerminalRenamed {
+            request_id: Some("r2".into()),
+            session_id: 7,
+            name: "build".into(),
+        };
+        let renamed_json = serde_json::to_string(&renamed).unwrap();
+        assert_eq!(
+            renamed_json,
+            r#"{"type":"terminal_renamed","request_id":"r2","session_id":7,"name":"build"}"#
+        );
+
+        let lost = NodeMessage::TerminalLost {
+            sessions: vec![LostSession {
+                session_id: 7,
+                name: "build".into(),
+                shell: "login".into(),
+                state: "running".into(),
+                exit_code: None,
+                reason: "node_restart".into(),
+            }],
+        };
+        let lost_json = serde_json::to_string(&lost).unwrap();
+        assert!(lost_json.contains(r#""type":"terminal_lost""#));
+        assert_eq!(serde_json::from_str::<NodeMessage>(&lost_json).unwrap(), lost);
     }
 
     #[test]

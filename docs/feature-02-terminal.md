@@ -3,8 +3,10 @@
 Scope: node-side PTY engine, panel relay/protocol and tests. Panel terminal UI is not
 included (Kabir gives UI layout separately).
 
-Note: Hindsight `kabir-build` holds `pilcrow-master-spec` but no `pilcrow-02-terminal`
-document. This build follows the feature brief supplied directly by Kabir.
+Note: the first build followed the feature brief supplied directly by Kabir because
+`pilcrow-02-terminal` was not reachable then. The real spec was later recalled from
+Hindsight bank `pilcrow` (document `pilcrow-02-terminal`). The recheck, gap list and
+fixes are in `docs/feature-02-recheck.md` (branch `feat/terminal-recheck`).
 
 ## Node engine (`node/`)
 
@@ -16,6 +18,14 @@ document. This build follows the feature brief supplied directly by Kabir.
   fallback `pwsh.exe`), and also supports `cmd` (`cmd.exe`) and `wsl` (`wsl.exe`).
   Shell selection is tested as pure logic; live Windows shells are not yet tested.
 - **Multiple named sessions** per machine; duplicate names are rejected with `name_taken`.
+  Sessions can be renamed (`terminal_rename` -> `terminal_renamed`; empty name gives
+  `invalid_name`, duplicate gives `name_taken`). Maximum 32 concurrent sessions per
+  machine; beyond that create returns `too_many_sessions`.
+- **Node restart honesty**: the session manifest is persisted at
+  `<state_dir>/terminals.json`. On startup the node reports sessions from the previous
+  run as lost (`terminal_lost`, reason `node_restart`) and resets the manifest;
+  orphan process trees are cleaned by `cleanup_strays`. Sessions do not survive a
+  node restart (honest loss for v1).
 - **Scrollback** (`src/scrollback.rs`): node-side ring buffer, default and minimum
   10,000 lines. Retained after shell exit and after panel disconnects.
 - **Resize** propagates to the PTY (`MasterPty::resize`) and updates session metadata.
@@ -57,6 +67,9 @@ document. This build follows the feature brief supplied directly by Kabir.
   not deleted. Create/attach/input return `machine_offline`. On reconnect, sessions
   sync again and can be attached.
 - **Explicit close** (`terminal_close` -> node `terminal_closed`) deletes the cached row.
+- **Lost sessions** (`terminal_lost` from node after a restart) delete stale cached rows,
+  cancel pending attaches with `session_lost`, and are broadcast to browsers so
+  sessions never vanish silently.
 - Browser `terminal_list` is answered locally from the cache with `reachable`.
 - Attach flow: panel assigns `attach_id`; node sends scrollback binary frame then
   `terminal_attached`; output binary frames route to browsers attached to that session.
@@ -75,8 +88,10 @@ document. This build follows the feature brief supplied directly by Kabir.
 ## Unproven / gaps
 
 - Windows ConPTY live behaviour (PowerShell/cmd/WSL spawn, resize, taskkill `/T` tree
-  kill verification) is **unproven** until Kabir tests on Windows. Registry termination
-  on Windows returns false (not assumed killed).
+  kill verification) is **unproven** until Kabir tests on Windows. Windows close now
+  returns `kill_not_verified` (taskkill is issued but tree death is not verified).
+- Session survival across a node restart is not implemented; lost sessions are
+  reported honestly via `terminal_lost` and orphans are cleaned on startup.
 - Full node binary to running panel end-to-end over a real TCP process was not run here;
   node and panel protocol logic are unit/integration tested separately.
 - Panel terminal UI is intentionally not built.

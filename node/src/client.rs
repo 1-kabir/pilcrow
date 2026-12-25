@@ -159,6 +159,12 @@ async fn connect_and_serve(
             sessions: terminals.list(),
         },
     )?;
+    // Report sessions lost to a node restart honestly, once the panel has them.
+    let lost = terminals.lost_reports();
+    if !lost.is_empty() {
+        send_node_message(&ws_tx, &NodeMessage::TerminalLost { sessions: lost })?;
+        terminals.clear_lost_reports();
+    }
 
     let event_tx = ws_tx.clone();
     let mut events_rx = terminals.subscribe_events();
@@ -418,6 +424,25 @@ fn handle_panel_message(
                 send_terminal_error(ws_tx, None, None, Some(session_id), error);
             }
         }
+        PanelMessage::TerminalRename {
+            request_id,
+            session_id,
+            name,
+        } => match terminals.rename(session_id, &name) {
+            Ok(info) => {
+                let _ = send_node_message(
+                    ws_tx,
+                    &NodeMessage::TerminalRenamed {
+                        request_id,
+                        session_id,
+                        name: info.name,
+                    },
+                );
+            }
+            Err(error) => {
+                send_terminal_error(ws_tx, request_id, None, Some(session_id), error)
+            }
+        },
         PanelMessage::TerminalKey { session_id, key } => {
             if let Err(error) = terminals.send_key(session_id, &key) {
                 send_terminal_error(ws_tx, None, None, Some(session_id), error);

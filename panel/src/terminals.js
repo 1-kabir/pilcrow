@@ -35,6 +35,7 @@ const FORWARDED_BROWSER_TYPES = new Set([
   'terminal_detach',
   'terminal_resize',
   'terminal_close',
+  'terminal_rename',
   'terminal_key',
   'terminal_scrollback',
 ]);
@@ -205,6 +206,40 @@ export class TerminalHub {
         this.broadcast(machineId, { ...msg, machine_id: machineId });
         break;
       }
+      case 'terminal_renamed': {
+        const rows = this.listCached(machineId);
+        const existing = rows.find((r) => r.session_id === msg.session_id);
+        if (existing) {
+          this.upsertCached(machineId, { ...existing, name: msg.name });
+        }
+        this.broadcast(machineId, { ...msg, machine_id: machineId });
+        break;
+      }
+      case 'terminal_lost': {
+        // Node restarted and could not keep these sessions. Remove them from the
+        // cache and tell browsers explicitly, so they never vanish silently.
+        const lost = Array.isArray(msg.sessions) ? msg.sessions : [];
+        for (const lostSession of lost) {
+          this.deleteCached(machineId, lostSession.session_id);
+          for (const [bws, browser] of this.browsers) {
+            if (browser.machineId !== machineId) continue;
+            browser.attached.delete(lostSession.session_id);
+            for (const [attachId, sessionId] of browser.pending) {
+              if (sessionId === lostSession.session_id) {
+                browser.pending.delete(attachId);
+                this.sendJson(bws, {
+                  type: 'terminal_error',
+                  attach_id: attachId,
+                  session_id: lostSession.session_id,
+                  error: 'session_lost',
+                });
+              }
+            }
+          }
+        }
+        this.broadcast(machineId, { ...msg, machine_id: machineId, sessions: lost });
+        break;
+      }
       case 'terminal_closed':
         this.deleteCached(machineId, msg.session_id);
         for (const [bws, browser] of this.browsers) {
@@ -249,12 +284,16 @@ export class TerminalHub {
     } else if (frame.kind === FRAME_SCROLLBACK) {
       for (const [bws, browser] of this.browsers) {
         if (browser.machineId !== machineId) continue;
-        for (const sessionId of browser.pending.values()) {
-          if (sessionId === frame.sessionId) {
-            this.sendBinary(bws, buf);
-            break;
+        let wants = browser.attached.has(frame.sessionId);
+        if (!wants) {
+          for (const sessionId of browser.pending.values()) {
+            if (sessionId === frame.sessionId) {
+              wants = true;
+              break;
+            }
           }
         }
+        if (wants) this.sendBinary(bws, buf);
       }
     }
   }
@@ -319,6 +358,20 @@ export class TerminalHub {
         ...msg,
         request_id: msg.request_id ?? `r_${crypto.randomBytes(4).toString('hex')}`,
       });
+      return;
+    }
+
+    if (msg.type === 'terminal_rename') {
+      if (typeof msg.session_id !== 'number' || typeof msg.name !== 'string') {
+        this.sendJson(ws, {
+          type: 'terminal_error',
+          request_id: msg.request_id ?? null,
+          session_id: msg.session_id,
+          error: 'invalid_request',
+        });
+        return;
+      }
+      this.sendToNode(machineId, msg);
       return;
     }
 

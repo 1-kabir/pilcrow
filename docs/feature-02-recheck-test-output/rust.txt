@@ -1,0 +1,80 @@
+   Compiling pilcrow-node v0.1.0 (/workspace/chats/332d482d8e1ca6834c9bd112/node)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.35s
+     Running unittests src/lib.rs (target/debug/build/pilcrow-node/4d1ab395610f2ad2/out/pilcrow_node-4d1ab395610f2ad2)
+
+running 60 tests
+test backoff::tests::exponential_sequence_is_capped ... ok
+test backoff::tests::next_delay_applies_jitter_and_bounds ... ok
+test backoff::tests::reset_returns_to_base ... ok
+test credentials::tests::credentials_roundtrip ... ok
+test enrol::tests::derives_ws_url_from_panel_url ... ok
+test credentials::tests::missing_credentials_error_mentions_enroll ... ok
+test files::tests::chunked_upload_resume_restart_and_interrupted_honesty ... ok
+test files::tests::crud_create_list_read_save_rename_move_copy_delete ... ok
+test files::tests::atomic_save_and_conflict_detection ... ok
+test files::tests::list_pagination_hidden_sort_and_search ... ok
+test files::tests::path_traversal_guard_rejects_bad_paths ... ok
+test files::tests::permission_denied_names_path ... ok
+test files::tests::range_read_streams_offsets_with_bounded_chunks ... ok
+test files::tests::recursive_delete_returns_count_first_and_requires_confirm ... ok
+test files::tests::symlink_delete_guard_never_deletes_outside_target ... ok
+test keys::tests::arrow_keys ... ok
+test keys::tests::control_and_editing_keys ... ok
+test keys::tests::ctrl_and_alt_combinations ... ok
+test keys::tests::function_keys ... ok
+test keys::tests::page_and_arrow_aliases_match_canonical_sequences ... ok
+test keys::tests::unknown_keys_are_rejected ... ok
+test protocol::tests::binary_frames_roundtrip_and_reject_bad_input ... ok
+test protocol::tests::file_messages_and_frames_roundtrip ... ok
+test protocol::tests::node_messages_serialise_with_type_tag ... ok
+test protocol::tests::panel_messages_deserialise ... ok
+test protocol::tests::terminal_control_messages_roundtrip ... ok
+test registry::tests::cleanup_kills_tracked_real_process_and_verifies ... ok
+test registry::tests::cleanup_reports_only_verified_kills ... ok
+test registry::tests::cleanup_skips_pid_reuse_for_real_process ... ok
+test registry::tests::cleanup_with_skips_recycled_pid ... ok
+test registry::tests::registry_roundtrip_and_remove ... ok
+test scrollback::tests::default_cap_is_at_least_ten_thousand_lines ... ok
+test scrollback::tests::scrollback_caps_at_ten_thousand_lines_and_keeps_newest ... ok
+test scrollback::tests::scrollback_handles_chunked_partial_lines_and_crlf ... ok
+test files::tests::folder_zip_roundtrip_hash_identical_and_cleans_temp_files ... ok
+test scrollback::tests::scrollback_ring_keeps_rolling_after_cap ... ok
+test shell::tests::unix_falls_back_to_sh ... ok
+test shell::tests::unix_falls_back_when_env_shell_missing ... ok
+test shell::tests::unix_rejects_missing_requested_shell ... ok
+test shell::tests::unix_uses_login_shell_from_env ... ok
+test shell::tests::windows_defaults_to_powershell ... ok
+test shell::tests::windows_detects_cmd_and_wsl ... ok
+test shell::tests::windows_missing_shell_is_an_error ... ok
+test shell::tests::windows_powershell_falls_back_to_pwsh ... ok
+test scrollback::tests::unterminated_line_is_bounded ... ok
+test terminal::tests::close_kills_whole_process_tree_and_removes_session ... ok
+test terminal::tests::live_output_is_forwarded_without_timer_batching ... ok
+test terminal::tests::node_restart_reports_lost_sessions_honestly ... ok
+test terminal::tests::multiple_named_sessions_are_independent ... ok
+test terminal::tests::output_flush_interval_is_at_most_16ms ... ok
+test terminal::tests::pty_lifecycle_spawn_input_output_exit_code_and_scrollback ... ok
+test terminal::tests::orphan_cleanup_on_restart_kills_tracked_terminal_tree ... ok
+test terminal::tests::rename_session_updates_name_and_manifest ... ok
+test terminal::tests::resize_propagates_to_pty ... ok
+test terminal::tests::scrollback_cap_enforced_on_live_pty_output ... ok
+test terminal::tests::scrollback_survives_simulated_panel_disconnect_and_reattach ... ok
+test terminal::tests::shell_exit_cleans_up_background_process_group ... ok
+test terminal::tests::shell_runs_as_same_user_as_node ... ok
+test terminal::tests::session_cap_is_32_and_enforced_with_clear_error ... ok
+test terminal::tests::special_key_messages_write_terminal_sequences ... ok
+
+test result: ok. 60 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.21s
+
+     Running unittests src/main.rs (target/debug/build/pilcrow-node/aac017b8600b6318/out/pilcrow_node-aac017b8600b6318)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests pilcrow_node
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

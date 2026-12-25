@@ -24,14 +24,14 @@ pub fn encode_key(name: &str) -> Option<Vec<u8>> {
         "backspace" | "bs" => Some(b"\x7f"),
         "delete" | "del" => Some(b"\x1b[3~"),
         "insert" | "ins" => Some(b"\x1b[2~"),
-        "up" => Some(b"\x1b[A"),
-        "down" => Some(b"\x1b[B"),
-        "right" => Some(b"\x1b[C"),
-        "left" => Some(b"\x1b[D"),
+        "up" | "arrow-up" | "arrowup" => Some(b"\x1b[A"),
+        "down" | "arrow-down" | "arrowdown" => Some(b"\x1b[B"),
+        "right" | "arrow-right" | "arrowright" => Some(b"\x1b[C"),
+        "left" | "arrow-left" | "arrowleft" => Some(b"\x1b[D"),
         "home" => Some(b"\x1b[H"),
         "end" => Some(b"\x1b[F"),
-        "pageup" | "pgup" => Some(b"\x1b[5~"),
-        "pagedown" | "pgdn" => Some(b"\x1b[6~"),
+        "pageup" | "pgup" | "page-up" | "pg-up" => Some(b"\x1b[5~"),
+        "pagedown" | "pgdn" | "page-down" | "pg-down" | "pg-dn" => Some(b"\x1b[6~"),
         "f1" => Some(b"\x1bOP"),
         "f2" => Some(b"\x1bOQ"),
         "f3" => Some(b"\x1bOR"),
@@ -130,9 +130,20 @@ mod tests {
         assert_eq!(encode_key("Ctrl+C").unwrap(), vec![0x03]);
         assert_eq!(encode_key("ctrl+a").unwrap(), vec![0x01]);
         assert_eq!(encode_key("ctrl+d").unwrap(), vec![0x04]);
+        assert_eq!(encode_key("ctrl+l").unwrap(), vec![0x0c]);
         assert_eq!(encode_key("ctrl+z").unwrap(), vec![0x1a]);
         assert_eq!(encode_key("ctrl+space").unwrap(), vec![0x00]);
         assert_eq!(encode_key("alt+x").unwrap(), vec![0x1b, b'x']);
+    }
+
+    #[test]
+    fn page_and_arrow_aliases_match_canonical_sequences() {
+        assert_eq!(encode_key("page_up").unwrap(), b"\x1b[5~");
+        assert_eq!(encode_key("page-down").unwrap(), b"\x1b[6~");
+        assert_eq!(encode_key("pg-up").unwrap(), b"\x1b[5~");
+        assert_eq!(encode_key("pg_dn").unwrap(), b"\x1b[6~");
+        assert_eq!(encode_key("arrow-up").unwrap(), b"\x1b[A");
+        assert_eq!(encode_key("arrow_down").unwrap(), b"\x1b[B");
     }
 
     #[test]

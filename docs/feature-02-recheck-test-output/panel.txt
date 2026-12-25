@@ -1,0 +1,33 @@
+
+> pilcrow-panel@0.1.0 test
+> node --test test/*.test.js
+
+✔ password hashing and verification (124.759125ms)
+✔ panel login and session lifecycle (149.658875ms)
+✔ files API: auth, machine checks, CRUD relay, error mapping (251.652309ms)
+✔ download honours HTTP Range through the relay and never inlines unsafe types (192.872103ms)
+✔ chunked upload relays progress and stays honest when the machine drops (235.295862ms)
+✔ folder zip streams in chunks and closes the node transfer (156.404179ms)
+✔ presence: online on connect/heartbeat, offline after heartbeat staleness (4.77191ms)
+✔ presence: disconnect marks offline immediately but keeps last seen (0.934649ms)
+✔ isStale handles never-seen and threshold boundaries (0.489913ms)
+✔ closeAll revokes active sockets and marks offline (0.95041ms)
+✔ panel end-to-end: login, enrolment, websocket heartbeat and offline transition (698.530451ms)
+✔ panel terminal relay: create, attach, scrollback, binary output/input, resize, key, exit, close (256.83015ms)
+✔ session persists across panel browser disconnect and machine offline; explicit close is the only delete (302.886958ms)
+✔ session rename, scrollback request delivery and cap error pass-through (250.679078ms)
+✔ node restart reports lost sessions honestly and clears stale cache rows (180.707154ms)
+✔ terminal binary frame encoding is bounded and rejects unknown frames (0.452814ms)
+✔ terminal websocket requires panel login and a known machine (157.597405ms)
+✔ one-time enrolment token: create, exchange once, reject reuse (3.846143ms)
+✔ expired token is rejected and stays unused (0.845909ms)
+✔ unknown token and malformed enrolment requests are rejected (1.204711ms)
+✔ per-machine key validation and revocation (1.02941ms)
+ℹ tests 21
+ℹ suites 0
+ℹ pass 21
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 3558.530623

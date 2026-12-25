@@ -6,7 +6,7 @@
 //! removes a session and kills its whole process tree.
 
 use crate::keys::encode_key;
-use crate::protocol::TerminalInfo;
+use crate::protocol::{LostSession, TerminalInfo};
 use crate::scrollback::Scrollback;
 use crate::registry;
 use crate::shell::{resolve_shell, OsKind, ShellSpec};
@@ -14,7 +14,7 @@ use crate::{now_ms, DEFAULT_SCROLLBACK_LINES};
 use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -23,9 +23,14 @@ use std::time::Duration;
 use tokio::sync::broadcast;
 
 /// Maximum time output may wait in the node before it is flushed to the panel.
+/// Output is not batched on a timer: each PTY read is forwarded immediately, so
+/// the real wait is far below this bound.
 pub const OUTPUT_FLUSH_INTERVAL_MS: u64 = 16;
+/// Resource guard: maximum concurrent sessions per machine.
+pub const MAX_SESSIONS_PER_MACHINE: usize = 32;
 const READ_BUF_LEN: usize = 8192;
 const OUTPUT_CHANNEL_CAPACITY: usize = 1024;
+const MANIFEST_FILE: &str = "terminals.json";
 
 #[derive(Debug, Clone)]
 pub struct OutputChunk {
@@ -107,9 +112,13 @@ struct ManagerInner {
     next_id: Mutex<u32>,
     events_tx: broadcast::Sender<TerminalEvent>,
     scrollback_lines: usize,
+    max_sessions: usize,
     /// When set, every session process is registered here so a node restart can
-    /// clean up orphaned trees.
+    /// clean up orphaned trees, and the session manifest is kept here so a restart
+    /// can report lost sessions honestly.
     state_dir: Option<PathBuf>,
+    persist_lock: Mutex<()>,
+    lost_reports: Mutex<Vec<LostSession>>,
 }
 
 impl Default for TerminalManager {
@@ -124,16 +133,71 @@ impl TerminalManager {
     }
 
     pub fn with_state_dir(scrollback_lines: usize, state_dir: Option<PathBuf>) -> Self {
+        Self::with_limits(scrollback_lines, state_dir, MAX_SESSIONS_PER_MACHINE)
+    }
+
+    pub fn with_limits(
+        scrollback_lines: usize,
+        state_dir: Option<PathBuf>,
+        max_sessions: usize,
+    ) -> Self {
         let (events_tx, _) = broadcast::channel(256);
+        let mut lost_reports = Vec::new();
+        if let Some(dir) = &state_dir {
+            // PTY processes cannot survive the node process. Any session recorded in
+            // the manifest before this start is therefore lost; report it honestly
+            // instead of letting it vanish, then reset the manifest for this run.
+            for info in read_manifest(dir) {
+                lost_reports.push(LostSession {
+                    session_id: info.session_id,
+                    name: info.name,
+                    shell: info.shell,
+                    state: info.state,
+                    exit_code: info.exit_code,
+                    reason: "node_restart".to_string(),
+                });
+            }
+            write_manifest(dir, &[]);
+        }
         Self {
             inner: Arc::new(ManagerInner {
                 sessions: Mutex::new(HashMap::new()),
                 next_id: Mutex::new(1),
                 events_tx,
                 scrollback_lines,
+                max_sessions: max_sessions.max(1),
                 state_dir,
+                persist_lock: Mutex::new(()),
+                lost_reports: Mutex::new(lost_reports),
             }),
         }
+    }
+
+    /// Sessions from a previous node run that did not survive. Call
+    /// `clear_lost_reports` once the panel has been told.
+    pub fn lost_reports(&self) -> Vec<LostSession> {
+        self.inner
+            .lost_reports
+            .lock()
+            .map(|l| l.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn clear_lost_reports(&self) {
+        if let Ok(mut l) = self.inner.lost_reports.lock() {
+            l.clear();
+        }
+    }
+
+    fn persist_manifest(&self) {
+        let Some(dir) = &self.inner.state_dir else {
+            return;
+        };
+        let Ok(_guard) = self.inner.persist_lock.lock() else {
+            return;
+        };
+        let sessions = self.list();
+        write_manifest(dir, &sessions);
     }
 
     pub fn subscribe_events(&self) -> broadcast::Receiver<TerminalEvent> {
@@ -174,6 +238,9 @@ impl TerminalManager {
             .sessions
             .lock()
             .map_err(|_| "session_lock_poisoned".to_string())?;
+        if sessions.len() >= self.inner.max_sessions {
+            return Err("too_many_sessions".to_string());
+        }
 
         let session_id = {
             let mut next = self.inner.next_id.lock().map_err(|_| "session_lock_poisoned".to_string())?;
@@ -291,6 +358,7 @@ impl TerminalManager {
             let handle = handle.clone();
             let events_tx = self.inner.events_tx.clone();
             let state_dir = self.inner.state_dir.clone();
+            let mgr = self.clone();
             thread::Builder::new()
                 .name(format!("pilcrow-pty-wait-{session_id}"))
                 .spawn(move || {
@@ -308,10 +376,13 @@ impl TerminalManager {
                         return;
                     }
                     let exit_code = status.ok().map(|s| s.exit_code() as i32);
-                    if let Ok(mut info) = handle.info.lock() {
-                        info.state = "exited".to_string();
-                        info.exit_code = exit_code;
+                    {
+                        if let Ok(mut info) = handle.info.lock() {
+                            info.state = "exited".to_string();
+                            info.exit_code = exit_code;
+                        }
                     }
+                    mgr.persist_manifest();
                     let _ = events_tx.send(TerminalEvent::Exited {
                         session_id,
                         exit_code,
@@ -322,8 +393,42 @@ impl TerminalManager {
 
         sessions.insert(session_id, handle);
         drop(sessions);
+        self.persist_manifest();
         let _ = self.inner.events_tx.send(TerminalEvent::Created(info.clone()));
         Ok(info)
+    }
+
+    /// Rename a session. Names are trimmed and unique per machine.
+    pub fn rename(&self, session_id: u32, name: &str) -> Result<TerminalInfo, String> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err("invalid_name".to_string());
+        }
+        let handle = self.handle(session_id)?;
+        {
+            let sessions = self
+                .inner
+                .sessions
+                .lock()
+                .map_err(|_| "session_lock_poisoned".to_string())?;
+            for (id, other) in sessions.iter() {
+                if *id == session_id {
+                    continue;
+                }
+                if other.info().map(|i| i.name == trimmed).unwrap_or(false) {
+                    return Err("name_taken".to_string());
+                }
+            }
+        }
+        {
+            let mut info = handle
+                .info
+                .lock()
+                .map_err(|_| "session_lock_poisoned".to_string())?;
+            info.name = trimmed.to_string();
+        }
+        self.persist_manifest();
+        handle.info()
     }
 
     fn resolve_shell(&self, requested: Option<&str>) -> Result<ShellSpec, String> {
@@ -386,6 +491,7 @@ impl TerminalManager {
         if let (Some(dir), Some(pid)) = (&self.inner.state_dir, handle.pid) {
             let _ = registry::deregister_child(dir, pid);
         }
+        self.persist_manifest();
         let _ = self
             .inner
             .events_tx
@@ -415,6 +521,30 @@ impl TerminalManager {
             .get(&session_id)
             .cloned()
             .ok_or_else(|| "session_not_found".to_string())
+    }
+}
+
+fn manifest_path(state_dir: &Path) -> PathBuf {
+    state_dir.join(MANIFEST_FILE)
+}
+
+fn read_manifest(state_dir: &Path) -> Vec<TerminalInfo> {
+    match std::fs::read_to_string(manifest_path(state_dir)) {
+        Ok(raw) if !raw.trim().is_empty() => serde_json::from_str(&raw).unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+fn write_manifest(state_dir: &Path, sessions: &[TerminalInfo]) {
+    if std::fs::create_dir_all(state_dir).is_err() {
+        return;
+    }
+    let Ok(data) = serde_json::to_vec_pretty(sessions) else {
+        return;
+    };
+    let tmp = state_dir.join(format!("{MANIFEST_FILE}.tmp"));
+    if std::fs::write(&tmp, data).is_ok() {
+        let _ = std::fs::rename(&tmp, manifest_path(state_dir));
     }
 }
 
@@ -456,7 +586,6 @@ fn kill_pid_tree(pid: Option<u32>, killer: &Mutex<Box<dyn ChildKiller + Send + S
 
 #[cfg(windows)]
 fn kill_pid_tree(pid: Option<u32>, killer: &Mutex<Box<dyn ChildKiller + Send + Sync>>) -> bool {
-    let mut ok = true;
     if let Some(pid) = pid {
         // ConPTY child trees: taskkill /T kills the shell and its descendants.
         let _ = std::process::Command::new("taskkill")
@@ -464,13 +593,13 @@ fn kill_pid_tree(pid: Option<u32>, killer: &Mutex<Box<dyn ChildKiller + Send + S
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status();
-        // taskkill blocks until the tree is terminated; no portable verified check yet.
-        ok = true;
     }
     if let Ok(mut k) = killer.lock() {
         let _ = k.kill();
     }
-    ok
+    // Windows tree termination cannot be verified here yet, so report unverified
+    // rather than assuming the kill succeeded.
+    false
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -769,6 +898,146 @@ mod tests {
             thread::sleep(Duration::from_millis(25));
         }
         assert!(!process_alive(child_pid), "background child survived shell exit");
+        mgr.close(info.session_id).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rename_session_updates_name_and_manifest() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("pilcrow-term-rename-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mgr = TerminalManager::with_state_dir(DEFAULT_SCROLLBACK_LINES, Some(dir.clone()));
+        let a = mgr.create(Some("first"), Some("sh"), 80, 24).unwrap();
+        let b = mgr.create(Some("second"), Some("sh"), 80, 24).unwrap();
+
+        let renamed = mgr.rename(a.session_id, "  renamed  ").unwrap();
+        assert_eq!(renamed.name, "renamed");
+        assert_eq!(mgr.get(a.session_id).unwrap().name, "renamed");
+        let manifest = read_manifest(&dir);
+        assert!(manifest.iter().any(|i| i.session_id == a.session_id && i.name == "renamed"));
+
+        assert_eq!(mgr.rename(a.session_id, "   ").unwrap_err(), "invalid_name");
+        assert_eq!(mgr.rename(a.session_id, "second").unwrap_err(), "name_taken");
+        assert_eq!(mgr.rename(999_999, "x").unwrap_err(), "session_not_found");
+        // Renaming to its own name is allowed.
+        assert_eq!(mgr.rename(a.session_id, "renamed").unwrap().name, "renamed");
+
+        mgr.close(a.session_id).unwrap();
+        mgr.close(b.session_id).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_cap_is_32_and_enforced_with_clear_error() {
+        assert_eq!(MAX_SESSIONS_PER_MACHINE, 32);
+        let mgr = TerminalManager::with_limits(DEFAULT_SCROLLBACK_LINES, None, 2);
+        let a = mgr.create(Some("a"), Some("sh"), 80, 24).unwrap();
+        let b = mgr.create(Some("b"), Some("sh"), 80, 24).unwrap();
+        assert_eq!(
+            mgr.create(Some("c"), Some("sh"), 80, 24).unwrap_err(),
+            "too_many_sessions"
+        );
+        mgr.close(a.session_id).unwrap();
+        let c = mgr.create(Some("c"), Some("sh"), 80, 24).unwrap();
+        mgr.close(b.session_id).unwrap();
+        mgr.close(c.session_id).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn node_restart_reports_lost_sessions_honestly() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("pilcrow-term-lost-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = TerminalManager::with_state_dir(DEFAULT_SCROLLBACK_LINES, Some(dir.clone()));
+        let info = old.create(Some("before-restart"), Some("sh"), 80, 24).unwrap();
+        old.rename(info.session_id, "kept-name").unwrap();
+        assert_eq!(read_manifest(&dir).len(), 1);
+
+        // Simulate a node process restart: a new manager starts on the same state dir.
+        // It starts with no live sessions and reports the previous one as lost.
+        let restarted = TerminalManager::with_state_dir(DEFAULT_SCROLLBACK_LINES, Some(dir.clone()));
+        assert!(restarted.list().is_empty());
+        let lost = restarted.lost_reports();
+        assert_eq!(lost.len(), 1);
+        assert_eq!(lost[0].session_id, info.session_id);
+        assert_eq!(lost[0].name, "kept-name");
+        assert_eq!(lost[0].shell, "login");
+        assert_eq!(lost[0].reason, "node_restart");
+        restarted.clear_lost_reports();
+        assert!(restarted.lost_reports().is_empty());
+
+        // The manifest was reset, so another clean restart reports nothing.
+        let restarted2 = TerminalManager::with_state_dir(DEFAULT_SCROLLBACK_LINES, Some(dir.clone()));
+        assert!(restarted2.lost_reports().is_empty());
+
+        // Shut the old test manager down cleanly (closed flag stops the waiter write).
+        old.close(info.session_id).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shell_runs_as_same_user_as_node() {
+        let mgr = TerminalManager::default();
+        let info = mgr.create(Some("uid"), Some("sh"), 80, 24).unwrap();
+        let expected = format!("UID_MARK:{}", unsafe { libc::getuid() });
+        mgr.write(info.session_id, b"echo UID_MARK:$(id -u)\n").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut matched = false;
+        while Instant::now() < deadline {
+            let snap = String::from_utf8_lossy(&mgr.scrollback(info.session_id).unwrap()).into_owned();
+            if snap.lines().any(|l| l.trim().ends_with(&expected)) {
+                matched = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(matched, "shell uid did not match node uid ({expected})");
+        mgr.close(info.session_id).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn live_output_is_forwarded_without_timer_batching() {
+        let mgr = TerminalManager::default();
+        let info = mgr.create(Some("latency"), Some("sh"), 80, 24).unwrap();
+        let (_i, _s, _seq, mut rx) = mgr.attach(info.session_id).unwrap();
+        thread::sleep(Duration::from_millis(150));
+        while rx.try_recv().is_ok() {}
+
+        let start = Instant::now();
+        mgr.write(info.session_id, b"echo FLUSH_LATENCY_OK\n").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut seen = false;
+        while Instant::now() < deadline {
+            match rx.try_recv() {
+                Ok(chunk) => {
+                    if String::from_utf8_lossy(&chunk.data).contains("FLUSH_LATENCY_OK") {
+                        seen = true;
+                        break;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::TryRecvError::Empty) => {
+                    thread::sleep(Duration::from_millis(1))
+                }
+                Err(_) => break,
+            }
+        }
+        let elapsed = start.elapsed();
+        assert!(seen, "no live output chunk arrived");
+        assert!(
+            elapsed <= Duration::from_millis(500),
+            "live output took {elapsed:?}"
+        );
         mgr.close(info.session_id).unwrap();
     }
 
